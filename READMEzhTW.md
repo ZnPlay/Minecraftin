@@ -127,7 +127,7 @@ Gradle 會依建置電腦的作業系統和處理器，選用對應的原生函�
 | 想修改的內容 | 對應程式 |
 | --- | --- |
 | 地形或移動 | `TerrainGenerator` 用種子和雜訊函式產生地形與洞穴，`Player` 處理走路、飛行與碰撞。[TerrainGenerator](src/main/java/com/minecraftin/clone/world/TerrainGenerator.java) · [Player](src/main/java/com/minecraftin/clone/gameplay/Player.java) |
-| 創造背包裡的方塊 | 新增方塊和背包選項，再指定材質圖塊並產生像素。存檔會記錄方塊 ID，修改時要保留既有 ID。[BlockType](src/main/java/com/minecraftin/clone/world/BlockType.java) · [AtlasTiles](src/main/java/com/minecraftin/clone/render/AtlasTiles.java) · [TextureAtlas](src/main/java/com/minecraftin/clone/engine/TextureAtlas.java) |
+| 創造背包裡的方塊 | 新增方塊和背包選項，再指定材質圖塊並產生像素。[BlockType](src/main/java/com/minecraftin/clone/world/BlockType.java) · [AtlasTiles](src/main/java/com/minecraftin/clone/render/AtlasTiles.java) · [TextureAtlas](src/main/java/com/minecraftin/clone/engine/TextureAtlas.java) |
 | 背包介面或畫面效果 | `HudRenderer` 負責繪製快捷欄與背包，也會判斷滑鼠點到哪一格。著色器控制世界、介面和選取外框的繪製方式。[HudRenderer](src/main/java/com/minecraftin/clone/render/HudRenderer.java) · [著色器](src/main/resources/shaders) |
 | 存檔格式或退出流程 | `World` 讀寫二進位格式，`SaveController` 處理存檔失敗、重試與放棄確認。變更時可用測試檢查舊檔載入和寫入失敗後的復原行為。[World](src/main/java/com/minecraftin/clone/world/World.java) · [SaveController](src/main/java/com/minecraftin/clone/game/SaveController.java) · [存讀檔測試](src/test/java/com/minecraftin/clone/world/WorldPersistenceTest.java) |
 

@@ -5,6 +5,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvFileSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.DataOutputStream;
@@ -76,6 +77,25 @@ final class WorldPersistenceTest {
             out.writeInt(-1);
         }
         assertThrows(IllegalStateException.class, () -> world(file, 123).initialize());
+    }
+
+    @ParameterizedTest
+    @CsvFileSource(resources = "/save-v3-block-ids.csv", numLinesToSkip = 1)
+    void preservesHistoricalBlockIds(short savedId, BlockType expectedBlock) {
+        Chunk chunk = new Chunk(0, 0);
+        chunk.set(0, 0, 0, expectedBlock);
+        assertEquals(savedId, chunk.rawBlocks()[0]);
+        chunk.setRaw(0, 0, 0, savedId);
+        assertEquals(expectedBlock, chunk.get(0, 0, 0));
+    }
+
+    @Test
+    void everyBlockRoundTripsThroughPersistedStorage() {
+        Chunk chunk = new Chunk(0, 0);
+        for (BlockType block : BlockType.values()) {
+            chunk.set(0, 0, 0, block);
+            assertEquals(block, chunk.get(0, 0, 0), block.name());
+        }
     }
 
     @ParameterizedTest
