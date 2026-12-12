@@ -153,6 +153,88 @@ final class LightEngineTest {
     }
 
     @Test
+    void skylightAndTorchesEnterAllFourBordersOnLoadAndReload() {
+        Chunk center = world.getChunkIfLoaded(0, 0);
+        int top = GameConfig.CHUNK_HEIGHT - 1;
+        int last = GameConfig.CHUNK_SIZE - 1;
+        // One layer of leaves gives 14 at the top and 13 below. Across a border, full
+        // sunlight can brighten the second layer by exactly one level.
+        for (int i = 0; i <= last; i++) {
+            for (int j = 0; j <= last; j++) {
+                center.set(i, top, j, BlockType.LEAVES);
+                center.set(i, top - 1, j, BlockType.AIR);
+            }
+        }
+        LightEngine engine = new LightEngine(world);
+        engine.onChunkLoaded(center);
+        assertEquals(13, world.skyLightAt(0, top - 1, 8));
+        int[][] edges = {{0, 8, -1, 0}, {last, 8, 1, 0}, {8, 0, 0, -1}, {8, last, 0, 1}};
+        for (int[] edge : edges) {
+            int sx = edge[0] + edge[2];
+            int sz = edge[1] + edge[3];
+            world.getOrCreateChunk(edge[2], edge[3]);
+            assertEquals(14, world.skyLightAt(edge[0], top - 1, edge[1]));
+            world.setBlock(sx, top - 1, sz, BlockType.TORCH);
+        }
+        engine.onChunkLoaded(center);
+        for (int[] edge : edges) {
+            assertEquals(14, world.skyLightAt(edge[0], top - 1, edge[1]));
+            assertEquals(13, world.blockLightAt(edge[0], top - 1, edge[1]));
+        }
+        world.save();
+        world.close();
+        world = new World(tempDir.resolve("world.dat"), 0);
+        world.initialize();
+        for (int[] edge : edges) {
+            assertEquals(14, world.skyLightAt(edge[0], top - 1, edge[1]));
+            assertEquals(13, world.blockLightAt(edge[0], top - 1, edge[1]));
+        }
+    }
+
+    @Test
+    void reloadSpreadsOverlappingEmittersAcrossChunkEdges() {
+        int y = GameConfig.CHUNK_HEIGHT - 2;
+        for (int i = -2; i <= 2; i++) {
+            world.setBlock(i * GameConfig.CHUNK_SIZE, y, 0, BlockType.TORCH);
+            world.setBlock(i * GameConfig.CHUNK_SIZE - 1, y, -1, BlockType.GLOWSTONE);
+        }
+        world.ensureChunksAround(0, 0, 4);
+        int[][] expected = new int[81][32];
+        for (int x = -40; x <= 40; x++) {
+            for (int z = -16; z < 16; z++) {
+                expected[x + 40][z + 16] = world.blockLightAt(x, y, z);
+            }
+        }
+        world.save();
+        world.close();
+        try (World loaded = new World(tempDir.resolve("world.dat"), 0)) {
+            loaded.initialize();
+            for (int x = -40; x <= 40; x++) {
+                for (int z = -16; z < 16; z++) {
+                    assertEquals(expected[x + 40][z + 16], loaded.blockLightAt(x, y, z));
+                }
+            }
+        }
+    }
+
+    @Test
+    void skylightSpreadsFromInteriorShaftThroughShadowOnRebuild() {
+        Chunk center = world.getChunkIfLoaded(0, 0);
+        int top = GameConfig.CHUNK_HEIGHT - 1;
+        for (int i = 0; i < GameConfig.CHUNK_SIZE; i++) {
+            for (int j = 0; j < GameConfig.CHUNK_SIZE; j++) {
+                center.set(i, top, j, BlockType.STONE);
+                center.set(i, top - 1, j, BlockType.AIR);
+            }
+        }
+        center.set(8, top, 8, BlockType.AIR);
+        new LightEngine(world).onChunkLoaded(center);
+        assertEquals(15, world.skyLightAt(8, top - 1, 8));
+        assertEquals(14, world.skyLightAt(8, top - 1, 7));
+        assertEquals(12, world.skyLightAt(10, top - 1, 9));
+    }
+
+    @Test
     void opaqueCornerChangeInvalidatesDiagonalMesh() {
         Chunk diagonal = world.getOrCreateChunk(1, 1);
         diagonal.clearMeshDirty();

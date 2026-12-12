@@ -1,5 +1,6 @@
 package com.minecraftin.clone.world;
 
+import com.minecraftin.clone.config.GameConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
@@ -8,6 +9,68 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class ChunkMesherTest {
     @TempDir Path tempDir;
+
+    @Test
+    void packedLightPreservesBothChannelsAndReportsOnlyChanges() {
+        Chunk chunk = new Chunk(0, 0);
+        for (int sky = 0; sky <= 15; sky++) {
+            for (int block = 0; block <= 15; block++) {
+                chunk.setSkyLight(0, 0, 0, sky);
+                chunk.setBlockLight(0, 0, 0, block);
+                assertEquals(sky, chunk.skyLight(0, 0, 0));
+                assertEquals(block, chunk.blockLight(0, 0, 0));
+                assertFalse(chunk.setSkyLight(0, 0, 0, sky));
+                assertFalse(chunk.setBlockLight(0, 0, 0, block));
+                assertTrue(chunk.setSkyLight(0, 0, 0, 15 - sky));
+                assertEquals(block, chunk.blockLight(0, 0, 0));
+                assertTrue(chunk.setBlockLight(0, 0, 0, 15 - block));
+                assertEquals(15 - sky, chunk.skyLight(0, 0, 0));
+            }
+        }
+        assertThrows(IllegalArgumentException.class, () -> chunk.setSkyLight(0, 0, 0, 16));
+        assertThrows(IllegalArgumentException.class, () -> chunk.setBlockLight(0, 0, 0, -1));
+        assertFalse(chunk.setSkyLight(-1, 0, 0, 15));
+        assertFalse(chunk.setBlockLight(0, GameConfig.CHUNK_HEIGHT, 0, 15));
+    }
+
+    @Test
+    void snapshotMatchesAllNineChunksAcrossNegativeCoordinates() {
+        try (World world = new World(tempDir.resolve("world.dat"), 123)) {
+            int size = GameConfig.CHUNK_SIZE;
+            Chunk center = world.getOrCreateChunk(-1, -1);
+            world.ensureChunksAround(-1, -1, 2);
+            // Vary both channels and block IDs even on the flat top and bottom layers.
+            BlockType[] types = BlockType.values();
+            int n = 0;
+            for (int z = -1; z <= size; z++) {
+                for (int x = -1; x <= size; x++) {
+                    int wx = center.worldMinX() + x;
+                    int wz = center.worldMinZ() + z;
+                    Chunk source = world.getChunkIfLoaded(Math.floorDiv(wx, size), Math.floorDiv(wz, size));
+                    int lx = Math.floorMod(wx, size);
+                    int lz = Math.floorMod(wz, size);
+                    for (int y : new int[] {0, GameConfig.CHUNK_HEIGHT - 1}) {
+                        source.set(lx, y, lz, types[n % types.length]);
+                        source.setSkyLight(lx, y, lz, n & 15);
+                        source.setBlockLight(lx, y, lz, (n >> 4) & 15);
+                        n++;
+                    }
+                }
+            }
+            ChunkSnapshot snapshot = ChunkSnapshot.capture(center, world);
+            for (int z = -1; z <= size; z++) {
+                for (int x = -1; x <= size; x++) {
+                    int wx = center.worldMinX() + x;
+                    int wz = center.worldMinZ() + z;
+                    for (int y = 0; y < GameConfig.CHUNK_HEIGHT; y++) {
+                        assertEquals(world.peekBlock(wx, y, wz), snapshot.get(x, y, z));
+                        assertEquals(world.skyLightAt(wx, y, wz), snapshot.sky(x, y, z));
+                        assertEquals(world.blockLightAt(wx, y, wz), snapshot.block(x, y, z));
+                    }
+                }
+            }
+        }
+    }
 
     @Test
     void snapshotAndMeshRemainUnchangedAfterWorldMutation() {
@@ -52,6 +115,11 @@ final class ChunkMesherTest {
         assertEquals(1, world.chunkCount());
         assertEquals(BlockType.AIR, snapshot.get(-1, 120, -1));
         assertEquals(15, snapshot.sky(-1, 120, -1));
+        assertEquals(0, snapshot.block(-1, 120, -1));
+        assertEquals(15, snapshot.sky(16, 0, 3));
+        assertEquals(0, snapshot.block(5, 0, 16));
+        assertEquals(15, snapshot.sky(0, GameConfig.CHUNK_HEIGHT, 0));
+        assertEquals(0, snapshot.block(0, -1, 0));
         assertEquals(BlockType.BEDROCK, snapshot.get(0, -1, 0));
     }
 }

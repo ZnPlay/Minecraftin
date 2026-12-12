@@ -8,6 +8,9 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.ShortBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -1019,14 +1022,16 @@ public final class World implements AutoCloseable {
                 }
                 out.writeFloat(timeOfDay);
                 out.writeInt(chunks.size());
+                // Reuse one chunk-sized buffer. Absolute transfers leave its position at zero.
+                byte[] blockBytes = new byte[Chunk.BLOCK_COUNT * Short.BYTES];
+                ShortBuffer blockIds = ByteBuffer.wrap(blockBytes).order(ByteOrder.BIG_ENDIAN).asShortBuffer();
                 for (Chunk chunk : chunks.values()) {
                     out.writeInt(chunk.chunkX());
                     out.writeInt(chunk.chunkZ());
                     short[] data = chunk.rawBlocks();
                     out.writeInt(data.length);
-                    for (short value : data) {
-                        out.writeShort(value);
-                    }
+                    blockIds.put(0, data);
+                    out.write(blockBytes);
                 }
                 out.writeFloat(waterTickTimer);
                 out.writeInt(scheduledWaterCells.size());
@@ -1084,14 +1089,15 @@ public final class World implements AutoCloseable {
                 throw new IOException("Invalid world time");
             }
 
-            int blockCount = GameConfig.CHUNK_SIZE * GameConfig.CHUNK_HEIGHT * GameConfig.CHUNK_SIZE;
             int count = in.readInt();
             // Bound the declared count by the minimum record size before reading chunks.
             // Each record needs 12 bytes for X, Z, and block count, plus its block IDs.
-            if (count < 0 || count > fileSize / (12L + blockCount * Short.BYTES)) {
+            if (count < 0 || count > fileSize / (12L + Chunk.BLOCK_COUNT * Short.BYTES)) {
                 throw new IOException("Invalid chunk count: " + count);
             }
             Map<ChunkPos, Chunk> loadedChunks = new HashMap<>();
+            byte[] blockBytes = new byte[Chunk.BLOCK_COUNT * Short.BYTES];
+            ShortBuffer blockIds = ByteBuffer.wrap(blockBytes).order(ByteOrder.BIG_ENDIAN).asShortBuffer();
             for (int i = 0; i < count; i++) {
                 int chunkX = in.readInt();
                 int chunkZ = in.readInt();
@@ -1099,17 +1105,18 @@ public final class World implements AutoCloseable {
                     throw new IOException("Chunk outside supported world bounds: " + chunkX + ", " + chunkZ);
                 }
                 int length = in.readInt();
-                if (length != blockCount) {
+                if (length != Chunk.BLOCK_COUNT) {
                     throw new IOException("Invalid chunk size: " + length);
                 }
+                // Reject a short record before decoding so no bytes carry over from the last chunk.
+                in.readFully(blockBytes);
                 Chunk chunk = new Chunk(chunkX, chunkZ);
                 short[] data = chunk.rawBlocks();
-                for (int j = 0; j < length; j++) {
-                    short id = in.readShort();
+                blockIds.get(0, data);
+                for (short id : data) {
                     if (BlockType.byId(id).id() != id) {
                         throw new IOException("Unknown block ID: " + id);
                     }
-                    data[j] = id;
                 }
                 if (loadedChunks.putIfAbsent(chunk.pos(), chunk) != null) {
                     throw new IOException("Duplicate chunk: " + chunk.pos());
@@ -1152,9 +1159,7 @@ public final class World implements AutoCloseable {
             scheduledWaterCells.clear();
             scheduledWaterCells.addAll(loadedWater);
             waterTickTimer = loadedWaterTimer;
-            for (Chunk chunk : chunks.values()) {
-                lightEngine.onChunkLoaded(chunk);
-            }
+            lightEngine.onWorldLoaded(chunks.values());
             if (version < 4) {
                 restoreLegacyWaterSimulation();
             }

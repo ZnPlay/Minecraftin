@@ -1,5 +1,6 @@
 package com.minecraftin.clone.render;
 
+import com.minecraftin.clone.config.GameConfig;
 import com.minecraftin.clone.engine.*;
 import com.minecraftin.clone.util.FloatArrayBuilder;
 import com.minecraftin.clone.world.*;
@@ -195,6 +196,46 @@ final class TransparencyRegressionFixture {
         report.append("Stationary camera 60-frame mean ms=")
                 .append((System.nanoTime() - start) / 60_000_000.0)
                 .append(" (sort/upload cache reused; synthetic fixture, not gameplay FPS)\n");
+
+        // Turning away empties the draw batch, but all 25 meshes must survive the turn.
+        int[] beforeTurn = imagePixels();
+        camera.setRotation(90, 0);
+        renderer.render(world, camera, SIZE, SIZE, null);
+        if (meshes.size() != 25 || (int) get(get(renderer, "translucentMesh"), "vertexCount") != 0) {
+            throw new AssertionError("Turning away evicted in-range meshes or left stale water vertices");
+        }
+        camera.setRotation(-90, -25);
+        renderer.render(world, camera, SIZE, SIZE, null);
+        if (!java.util.Arrays.equals(beforeTurn, imagePixels())) {
+            throw new AssertionError("Water changed after turning back to the same view");
+        }
+
+        // Four layers exceed the staging cache limit. Upload every vertex, then let the
+        // oversized array go even if the camera stays still.
+        int visibleBeforeExpansion = ((List<?>) get(renderer, "translucentFaces")).size();
+        for (AutoCloseable mesh : meshes.values()) {
+            @SuppressWarnings("unchecked") List<Object> layer = (List<Object>) get(mesh, "translucent");
+            List<Object> layers = new java.util.ArrayList<>();
+            for (int i = 0; i < 4; i++) layers.addAll(layer);
+            set(mesh, "translucent", layers);
+        }
+        set(renderer, "transparencyDirty", true);
+        renderer.render(world, camera, SIZE, SIZE, null);
+        if ((int) get(get(renderer, "translucentMesh"), "vertexCount") != visibleBeforeExpansion * 4 * 6
+                || get(renderer, "translucentVertices") != null) {
+            throw new AssertionError("Oversized transparent batch was truncated or retained");
+        }
+
+        // Of the 5x5 chunks, only (2, 0) lies exactly on the circular retention boundary.
+        int boundaryX = (GameConfig.RENDER_DISTANCE_CHUNKS + 2) * GameConfig.CHUNK_SIZE;
+        camera.setPosition(boundaryX, 120, 0);
+        renderer.render(world, camera, SIZE, SIZE, null);
+        if (meshes.size() != 1 || !meshes.containsKey(new ChunkPos(2, 0))) {
+            throw new AssertionError("Wrong meshes retained at the render radius");
+        }
+        camera.setPosition(boundaryX + GameConfig.CHUNK_SIZE, 120, 0);
+        renderer.render(world, camera, SIZE, SIZE, null);
+        if (!meshes.isEmpty()) throw new AssertionError("Mesh retained beyond the render radius");
     }
 
     private static int[] render(WorldRenderer renderer, World world, Camera camera) {

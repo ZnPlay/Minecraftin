@@ -8,7 +8,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvFileSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -17,6 +20,9 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class WorldPersistenceTest {
+    // Versions 1–4 encode a fixed number of 16-bit IDs per chunk.
+    private static final int SAVED_BLOCK_COUNT = 16 * 128 * 16;
+
     @TempDir
     Path tempDir;
 
@@ -54,6 +60,74 @@ final class WorldPersistenceTest {
         assertEquals(new Vector3f(-0.5f, 121, -16.5f), position);
         assertEquals(original.timeOfDay(), loaded.timeOfDay());
         assertFalse(loaded.hasPendingSave());
+    }
+
+    @Test
+    void multipleChunksKeepVersionFourShortOrderAndRecordBoundaries() throws Exception {
+        Path file = tempDir.resolve("world.dat");
+        World original = world(file, 123);
+        original.initialize();
+        Chunk west = original.getOrCreateChunk(-1, 0);
+        Chunk east = original.getOrCreateChunk(1, 0);
+        west.set(0, 0, 0, BlockType.GLASS);
+        west.set(15, 127, 15, BlockType.RED_WOOL);
+        east.set(0, 0, 0, BlockType.STONE);
+        east.set(15, 127, 15, BlockType.BLUE_WOOL);
+        original.save();
+
+        // Read the wire format independently so matching mistakes in save and load cannot cancel.
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file)))) {
+            assertEquals(0x4D434C4E, in.readInt());
+            assertEquals(4, in.readInt());
+            assertEquals(123, in.readLong());
+            assertFalse(in.readBoolean());
+            assertEquals(original.timeOfDay(), in.readFloat());
+            assertEquals(2, in.readInt());
+            for (int i = 0; i < 2; i++) {
+                Chunk expected = original.getChunkIfLoaded(in.readInt(), in.readInt());
+                assertNotNull(expected);
+                assertEquals(SAVED_BLOCK_COUNT, in.readInt());
+                short[] ids = new short[SAVED_BLOCK_COUNT];
+                for (int j = 0; j < ids.length; j++) ids[j] = in.readShort();
+                assertArrayEquals(expected.rawBlocks(), ids);
+            }
+            assertEquals(0.0f, in.readFloat());
+            assertEquals(0, in.readInt());
+            assertEquals(-1, in.read());
+        }
+        original.close();
+        World loaded = world(file, 456);
+        loaded.initialize();
+        assertArrayEquals(west.rawBlocks(), loaded.getChunkIfLoaded(-1, 0).rawBlocks());
+        assertArrayEquals(east.rawBlocks(), loaded.getChunkIfLoaded(1, 0).rawBlocks());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rejectsTruncatedOrUnknownLastIdWithoutApplyingEarlierChunks(boolean truncate) throws Exception {
+        Path file = tempDir.resolve("world.dat");
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(file))) {
+            out.writeInt(0x4D434C4E);
+            out.writeInt(1);
+            out.writeLong(123);
+            out.writeInt(2);
+            for (int x = 0; x < 2; x++) {
+                out.writeInt(x);
+                out.writeInt(0);
+                out.writeInt(SAVED_BLOCK_COUNT);
+                out.write(new byte[(SAVED_BLOCK_COUNT - 1) * Short.BYTES]);
+                if (x == 0) out.writeShort(BlockType.GLASS.id());
+                else if (truncate) out.writeByte(0);
+                else out.writeShort(Short.MAX_VALUE);
+            }
+        }
+        byte[] before = Files.readAllBytes(file);
+        World loaded = world(file, 456);
+        IllegalStateException failure = assertThrows(IllegalStateException.class, loaded::initialize);
+        if (truncate) assertInstanceOf(EOFException.class, failure.getCause());
+        else assertEquals("Unknown block ID: " + Short.MAX_VALUE, failure.getCause().getMessage());
+        assertEquals(0, loaded.chunkCount());
+        assertArrayEquals(before, Files.readAllBytes(file));
     }
 
     @Test

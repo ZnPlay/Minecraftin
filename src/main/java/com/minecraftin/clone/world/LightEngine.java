@@ -2,6 +2,7 @@ package com.minecraftin.clone.world;
 
 import com.minecraftin.clone.config.GameConfig;
 import com.minecraftin.clone.util.LongQueue;
+import java.util.Collection;
 
 // Maintain sky and block light as separate levels from 0 to 15.
 // Spread additions breadth-first; remove dependent light before spreading surviving sources back
@@ -25,7 +26,6 @@ public final class LightEngine {
     // Reuse propagation queues between updates.
     private final LongQueue spreadQueue = new LongQueue(4096);
     private final LongQueue removalQueue = new LongQueue(1024);
-    private final LongQueue neighborSeedQueue = new LongQueue(1024);
     private final LongQueue blockSeedQueue = new LongQueue(1024);
     private final LongQueue retainedSources = new LongQueue(64);
 
@@ -37,52 +37,75 @@ public final class LightEngine {
     // neighbors.
     public void onChunkLoaded(Chunk chunk) {
         WorldBounds.requireChunk(chunk.chunkX(), chunk.chunkZ());
-        int minX = chunk.worldMinX();
-        int minZ = chunk.worldMinZ();
+        initializeDirectLight(chunk);
+        spreadChunkLight(chunk, false);
+    }
 
+    // On reload, avoid spreading into dark, uninitialized neighbors only to overwrite them
+    // on their turn. Drain the propagation queues per chunk to keep their size bounded.
+    void onWorldLoaded(Collection<Chunk> chunks) {
+        for (Chunk chunk : chunks) initializeDirectLight(chunk);
+        for (Chunk chunk : chunks) spreadChunkLight(chunk, true);
+    }
+
+    private static void initializeDirectLight(Chunk chunk) {
         // Seed direct light from the top; opaque full cubes stop it, while water and leaves reduce
         // it.
         for (int z = 0; z < GameConfig.CHUNK_SIZE; z++) {
             for (int x = 0; x < GameConfig.CHUNK_SIZE; x++) {
                 int level = MAX_LIGHT;
                 for (int y = GameConfig.CHUNK_HEIGHT - 1; y >= 0; y--) {
+                    BlockType block = chunk.get(x, y, z);
                     if (level > 0) {
-                        level = Math.max(0, propagatedLevel(CHANNEL_SKY, level, chunk.get(x, y, z).lightOpacity(), true));
+                        level = Math.max(0, propagatedLevel(CHANNEL_SKY, level, block.lightOpacity(), true));
                     }
                     chunk.setSkyLight(x, y, z, level);
+                    chunk.setBlockLight(x, y, z, block.lightEmission());
                 }
             }
         }
+    }
 
-        // Initialize block emission and queue sky-light cells above level 1; lower levels cannot
-        // brighten neighbors.
+    private void spreadChunkLight(Chunk chunk, boolean reloadingWorld) {
+        int minX = chunk.worldMinX();
+        int minZ = chunk.worldMinZ();
+        // Direct sky already accounts for every downward step and cannot brighten the cell
+        // above. A horizontal step loses at least one level. Only seed possible improvements;
+        // spread() queues each cell again if a later update actually brightens it.
+        int last = GameConfig.CHUNK_SIZE - 1;
         for (int y = 0; y < GameConfig.CHUNK_HEIGHT; y++) {
-            for (int z = 0; z < GameConfig.CHUNK_SIZE; z++) {
-                for (int x = 0; x < GameConfig.CHUNK_SIZE; x++) {
-                    int sky = chunk.skyLight(x, y, z);
-                    if (sky > 1) {
+            for (int z = 0; z <= last; z++) {
+                for (int x = 0; x <= last; x++) {
+                    int target = chunk.skyLight(x, y, z) - 1;
+                    if (target > 0 && ((x > 0 && chunk.skyLight(x - 1, y, z) < target)
+                            || (x < last && chunk.skyLight(x + 1, y, z) < target)
+                            || (z > 0 && chunk.skyLight(x, y, z - 1) < target)
+                            || (z < last && chunk.skyLight(x, y, z + 1) < target))) {
                         spreadQueue.add(pack(minX + x, y, minZ + z));
                     }
 
-                    int emission = chunk.get(x, y, z).lightEmission();
-                    chunk.setBlockLight(x, y, z, emission);
+                    // A prior chunk may already have spread through this one during reload.
+                    // Only local emitters still need to start their own propagation.
+                    if (chunk.blockLight(x, y, z) > 1 && chunk.get(x, y, z).lightEmission() > 1) {
+                        blockSeedQueue.add(pack(minX + x, y, minZ + z));
+                    }
                 }
             }
         }
+
+        // On a full reload each shared border only needs one comparison, and every emitter
+        // is visited in its own chunk. A single new chunk needs light from all four neighbors.
+        if (!reloadingWorld) {
+            seedBorder(chunk, -1, 0, true);
+            seedBorder(chunk, 0, -1, true);
+        }
+        seedBorder(chunk, 1, 0, !reloadingWorld);
+        seedBorder(chunk, 0, 1, !reloadingWorld);
         spread(CHANNEL_SKY);
-
-        for (int y = 0; y < GameConfig.CHUNK_HEIGHT; y++) {
-            for (int z = 0; z < GameConfig.CHUNK_SIZE; z++) {
-                for (int x = 0; x < GameConfig.CHUNK_SIZE; x++) {
-                    if (chunk.blockLight(x, y, z) > 1) {
-                        spreadQueue.add(pack(minX + x, y, minZ + z));
-                    }
-                }
-            }
+        while (!blockSeedQueue.isEmpty()) {
+            spreadQueue.add(blockSeedQueue.poll());
         }
         spread(CHANNEL_BLOCK);
-
-        seedFromNeighborBorders(chunk);
     }
 
     // World calls this after replacing the block so propagation sees the new material.
@@ -146,52 +169,29 @@ public final class LightEngine {
         return chunk.blockLight(World.localCoord(x, chunkX), y, World.localCoord(z, chunkZ));
     }
 
-    // Seed from loaded neighbor borders so existing light can enter the new chunk.
-    private void seedFromNeighborBorders(Chunk chunk) {
-        int minX = chunk.worldMinX();
-        int minZ = chunk.worldMinZ();
-        int maxX = minX + GameConfig.CHUNK_SIZE - 1;
-        int maxZ = minZ + GameConfig.CHUNK_SIZE - 1;
+    // Compare the two sides of each loaded border directly, without per-cell world lookups.
+    private void seedBorder(Chunk chunk, int dx, int dz, boolean includeNeighborBlockLight) {
+        Chunk neighbor = world.getChunkIfLoaded(chunk.chunkX() + dx, chunk.chunkZ() + dz);
+        if (neighbor == null) return;
 
-        // Copy seed coordinates for both channels; spread reads the current level when each
-        // coordinate is processed.
-        neighborSeedQueue.clear();
-        blockSeedQueue.clear();
+        int last = GameConfig.CHUNK_SIZE - 1;
         for (int y = 0; y < GameConfig.CHUNK_HEIGHT; y++) {
-            for (int x = minX; x <= maxX; x++) {
-                enqueueIfLoaded(neighborSeedQueue, x, y, minZ - 1);
-                enqueueIfLoaded(neighborSeedQueue, x, y, maxZ + 1);
+            for (int i = 0; i <= last; i++) {
+                int x = dx == 0 ? i : dx < 0 ? 0 : last;
+                int z = dz == 0 ? i : dz < 0 ? 0 : last;
+                int nx = dx == 0 ? i : last - x;
+                int nz = dz == 0 ? i : last - z;
+                int difference = chunk.skyLight(x, y, z) - neighbor.skyLight(nx, y, nz);
+                if (difference > 1) {
+                    spreadQueue.add(pack(chunk.worldMinX() + x, y, chunk.worldMinZ() + z));
+                } else if (difference < -1) {
+                    spreadQueue.add(pack(neighbor.worldMinX() + nx, y, neighbor.worldMinZ() + nz));
+                }
+                // Emitters in the new chunk are already queued, including those on the border.
+                if (includeNeighborBlockLight && neighbor.blockLight(nx, y, nz) > chunk.blockLight(x, y, z) + 1) {
+                    blockSeedQueue.add(pack(neighbor.worldMinX() + nx, y, neighbor.worldMinZ() + nz));
+                }
             }
-            for (int z = minZ; z <= maxZ; z++) {
-                enqueueIfLoaded(neighborSeedQueue, minX - 1, y, z);
-                enqueueIfLoaded(neighborSeedQueue, maxX + 1, y, z);
-            }
-        }
-
-        while (!neighborSeedQueue.isEmpty()) {
-            long value = neighborSeedQueue.poll();
-            spreadQueue.add(value);
-            blockSeedQueue.add(value);
-        }
-        spread(CHANNEL_SKY);
-
-        while (!blockSeedQueue.isEmpty()) {
-            spreadQueue.add(blockSeedQueue.poll());
-        }
-        spread(CHANNEL_BLOCK);
-    }
-
-    private void enqueueIfLoaded(LongQueue out, int x, int y, int z) {
-        int chunkX = World.chunkCoord(x);
-        int chunkZ = World.chunkCoord(z);
-        Chunk chunk = world.getChunkIfLoaded(chunkX, chunkZ);
-        if (chunk == null) {
-            return;
-        }
-        int localX = World.localCoord(x, chunkX);
-        int localZ = World.localCoord(z, chunkZ);
-        if (chunk.skyLight(localX, y, localZ) > 1 || chunk.blockLight(localX, y, localZ) > 1) {
-            out.add(pack(x, y, z));
         }
     }
 

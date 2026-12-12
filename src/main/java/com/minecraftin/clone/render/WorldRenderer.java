@@ -115,15 +115,17 @@ public final class WorldRenderer implements AutoCloseable {
     // Cache separate opaque and translucent meshes for each chunk.
     private final Map<ChunkPos, ChunkMeshes> chunkMeshes = new HashMap<>();
 
-    private final Set<ChunkPos> visibleChunks = new HashSet<>();
-
-    private final List<ChunkPos> visibleChunkOrder = new ArrayList<>();
+    private final List<ChunkMeshes> visibleMeshes = new ArrayList<>();
 
     // Retain transparent faces only for cached chunks, bounded by the existing render radius.
     // Rebuild one sorted GPU batch when the camera, visible geometry, or debris changes.
+    private static final int FLOATS_PER_FACE = 6 * ChunkMesher.STRIDE_FLOATS;
+    // Limit CPU staging storage kept between frames, never the geometry uploaded to the GPU.
+    private static final int MAX_CACHED_TRANSLUCENT_FLOATS = 4 * 1024 * 1024 / Float.BYTES;
     private final Mesh translucentMesh;
     private final List<TransparentFace> translucentFaces = new ArrayList<>();
-    private final List<TransparentFace> particleTranslucentFaces = new ArrayList<>();
+    private List<TransparentFace> particleTranslucentFaces = List.of();
+    private float[] translucentVertices;
     private final Matrix4f cachedTransparencyProjectionView = new Matrix4f();
     private boolean transparencyDirty = true;
 
@@ -538,8 +540,7 @@ public final class WorldRenderer implements AutoCloseable {
         int viewDistance = GameConfig.RENDER_DISTANCE_CHUNKS;
         int maxDistSq = viewDistance * viewDistance;
 
-        visibleChunks.clear();
-        visibleChunkOrder.clear();
+        visibleMeshes.clear();
         meshBuildCandidates.clear();
 
         for (int dz = -viewDistance; dz <= viewDistance; dz++) {
@@ -559,9 +560,9 @@ public final class WorldRenderer implements AutoCloseable {
                 }
 
                 ChunkPos key = chunk.pos();
-                // Keep in-range chunks in the retention set even when the frustum skips their
-                // drawing and build requests.
-                visibleChunks.add(key);
+                ChunkMeshes meshes = chunkMeshes.get(key);
+                // Mark cached meshes before frustum culling. Turning around should not evict them.
+                if (meshes != null) meshes.inRange = true;
 
                 int worldMinX = chunkX * GameConfig.CHUNK_SIZE;
                 int worldMinZ = chunkZ * GameConfig.CHUNK_SIZE;
@@ -569,13 +570,10 @@ public final class WorldRenderer implements AutoCloseable {
                     continue;
                 }
 
-                float distanceSq = chunkDistanceSq(key, cameraPosition.x, cameraPosition.z);
-                visibleChunkOrder.add(key);
-
-                ChunkMeshes meshes = chunkMeshes.get(key);
-
                 // Queue missing or dirty meshes only if the chunk has no pending build.
-                if ((meshes == null || chunk.isMeshDirty()) && !pendingMeshBuilds.contains(key)) {
+                if (pendingMeshBuilds.size() < maxPendingMeshBuilds
+                        && (meshes == null || chunk.isMeshDirty()) && !pendingMeshBuilds.contains(key)) {
+                    float distanceSq = chunkDistanceSq(key, cameraPosition.x, cameraPosition.z);
                     meshBuildCandidates.add(new MeshBuildCandidate(chunk, key, distanceSq));
                 }
 
@@ -584,6 +582,7 @@ public final class WorldRenderer implements AutoCloseable {
                     continue;
                 }
 
+                visibleMeshes.add(meshes);
                 model.identity().translate(chunk.worldMinX(), 0.0f, chunk.worldMinZ());
                 worldShader.setMat4("uModel", model);
                 meshes.opaque.draw();
@@ -596,7 +595,7 @@ public final class WorldRenderer implements AutoCloseable {
         // Release meshes outside the retained render radius; off-screen meshes inside the radius
         // remain cached.
         // World keeps the corresponding block data.
-        pruneChunkMeshes(visibleChunks);
+        pruneChunkMeshes();
     }
 
     // Capture data and clear meshDirty before submitting work on the game thread.
@@ -684,19 +683,19 @@ public final class WorldRenderer implements AutoCloseable {
         return dx * dx + dz * dz;
     }
 
-    // Evict meshes outside the in-range retention set, including chunks no longer loaded.
-    private void pruneChunkMeshes(Set<ChunkPos> visibleChunks) {
-        Iterator<Map.Entry<ChunkPos, ChunkMeshes>> iterator = chunkMeshes.entrySet().iterator();
-
+    // Consume the marks instead of rebuilding a second hash table of retained positions per frame.
+    private void pruneChunkMeshes() {
+        Iterator<ChunkMeshes> iterator = chunkMeshes.values().iterator();
         while (iterator.hasNext()) {
-            Map.Entry<ChunkPos, ChunkMeshes> entry = iterator.next();
-
-            if (visibleChunks.contains(entry.getKey())) {
+            ChunkMeshes meshes = iterator.next();
+            if (meshes.inRange) {
+                meshes.inRange = false;
                 continue;
             }
 
-            entry.getValue().close();
+            meshes.close();
             iterator.remove();
+            transparencyDirty = true;
         }
     }
 
@@ -770,8 +769,7 @@ public final class WorldRenderer implements AutoCloseable {
             addParticleCube(particle.translucent ? translucent : opaque, particle);
         }
         breakParticleMesh.update(opaque.toArray());
-        particleTranslucentFaces.clear();
-        particleTranslucentFaces.addAll(transparentFaces(translucent.toArray(), 0, 0));
+        particleTranslucentFaces = transparentFaces(translucent.toArray(), 0, 0);
         breakParticleMeshDirty = false;
         transparencyDirty = true;
     }
@@ -783,16 +781,25 @@ public final class WorldRenderer implements AutoCloseable {
     private void renderTranslucent(Camera camera) {
         if (transparencyDirty || !projViewMatrix.equals(cachedTransparencyProjectionView)) {
             translucentFaces.clear();
-            for (ChunkPos pos : visibleChunkOrder) {
-                ChunkMeshes meshes = chunkMeshes.get(pos);
-                if (meshes != null) translucentFaces.addAll(meshes.translucent);
+            for (ChunkMeshes meshes : visibleMeshes) {
+                collectTranslucentFaces(meshes.translucent);
             }
-            translucentFaces.addAll(particleTranslucentFaces);
-            for (TransparentFace face : translucentFaces) face.updateDepth(view);
+            collectTranslucentFaces(particleTranslucentFaces);
             translucentFaces.sort((a, b) -> Float.compare(b.depth, a.depth));
-            FloatArrayBuilder vertices = new FloatArrayBuilder(translucentFaces.size() * 48);
-            for (TransparentFace face : translucentFaces) face.appendTo(vertices);
-            translucentMesh.update(vertices.toArray());
+
+            // Mesh.update uploads the entire array, so shrink it even when the last face disappears.
+            int length = Math.multiplyExact(translucentFaces.size(), FLOATS_PER_FACE);
+            float[] vertices = translucentVertices;
+            if (vertices == null || vertices.length != length) {
+                vertices = new float[length];
+                translucentVertices = length <= MAX_CACHED_TRANSLUCENT_FLOATS ? vertices : null;
+            }
+            int offset = 0;
+            for (TransparentFace face : translucentFaces) {
+                System.arraycopy(face.vertices, face.offset, vertices, offset, FLOATS_PER_FACE);
+                offset += FLOATS_PER_FACE;
+            }
+            translucentMesh.update(vertices);
             cachedTransparencyProjectionView.set(projViewMatrix);
             transparencyDirty = false;
         }
@@ -805,14 +812,24 @@ public final class WorldRenderer implements AutoCloseable {
         glDepthMask(true);
     }
 
+    // Preserve source order for equal depths without allocating an addAll copy per chunk.
+    private void collectTranslucentFaces(List<TransparentFace> faces) {
+        for (int i = 0; i < faces.size(); i++) {
+            TransparentFace face = faces.get(i);
+            face.updateDepth(view);
+            translucentFaces.add(face);
+        }
+    }
+
     private static List<TransparentFace> transparentFaces(float[] vertices, int offsetX, int offsetZ) {
+        if (vertices.length == 0) return List.of();
         // Each mesher/particle face is a pair of triangles (six vertices, stride eight).
         for (int i = 0; i < vertices.length; i += ChunkMesher.STRIDE_FLOATS) {
             vertices[i] += offsetX;
             vertices[i + 2] += offsetZ;
         }
-        List<TransparentFace> faces = new ArrayList<>(vertices.length / 48);
-        for (int offset = 0; offset < vertices.length; offset += 48) {
+        List<TransparentFace> faces = new ArrayList<>(vertices.length / FLOATS_PER_FACE);
+        for (int offset = 0; offset < vertices.length; offset += FLOATS_PER_FACE) {
             faces.add(new TransparentFace(vertices, offset));
         }
         return faces;
@@ -837,13 +854,6 @@ public final class WorldRenderer implements AutoCloseable {
 
         private void updateDepth(Matrix4f view) {
             depth = -(view.m02() * centerX + view.m12() * centerY + view.m22() * centerZ + view.m32());
-        }
-
-        private void appendTo(FloatArrayBuilder out) {
-            for (int i = offset; i < offset + 48; i += 8) {
-                out.add(vertices[i], vertices[i + 1], vertices[i + 2], vertices[i + 3], vertices[i + 4],
-                        vertices[i + 5], vertices[i + 6], vertices[i + 7]);
-            }
         }
     }
 
@@ -1017,6 +1027,7 @@ public final class WorldRenderer implements AutoCloseable {
     private static final class ChunkMeshes implements AutoCloseable {
         private final Mesh opaque;
         private List<TransparentFace> translucent;
+        private boolean inRange;
 
         private ChunkMeshes(Mesh opaque, List<TransparentFace> translucent) {
             this.opaque = opaque;

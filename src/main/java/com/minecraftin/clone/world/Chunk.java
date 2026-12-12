@@ -5,6 +5,8 @@ import java.util.Arrays;
 
 // Store one chunk's blocks, lighting, and dirty flags; World coordinates changes across chunks.
 public final class Chunk {
+    static final int BLOCK_COUNT = GameConfig.CHUNK_SIZE * GameConfig.CHUNK_HEIGHT * GameConfig.CHUNK_SIZE;
+    public static final int ARRAY_PAYLOAD_BYTES = BLOCK_COUNT * (Short.BYTES + Byte.BYTES);
 
     private final int chunkX;
 
@@ -16,10 +18,8 @@ public final class Chunk {
     // Store blocks with X varying fastest, then Z, then Y; the save format uses this exact order.
     private final short[] blocks;
 
-    // Sky and block light use the block-array index and levels 0-15; they are rebuilt instead of
-    // saved.
-    private final byte[] skyLight;
-    private final byte[] blockLight;
+    // Sky occupies the low four bits and block light the high four. Both are rebuilt on load.
+    private final byte[] light;
 
     // Rebuild geometry after block or sampled neighbor-light changes.
     private boolean meshDirty = true;
@@ -33,10 +33,9 @@ public final class Chunk {
         this.chunkX = chunkX;
         this.chunkZ = chunkZ;
         this.pos = new ChunkPos(chunkX, chunkZ);
-        this.blocks = new short[GameConfig.CHUNK_SIZE * GameConfig.CHUNK_HEIGHT * GameConfig.CHUNK_SIZE];
+        this.blocks = new short[BLOCK_COUNT];
         Arrays.fill(this.blocks, (short) BlockType.AIR.id());
-        this.skyLight = new byte[this.blocks.length];
-        this.blockLight = new byte[this.blocks.length];
+        this.light = new byte[BLOCK_COUNT];
     }
 
     public int chunkX() {
@@ -107,7 +106,7 @@ public final class Chunk {
         if (!inBounds(localX, y, localZ)) {
             return 0;
         }
-        return skyLight[index(localX, y, localZ)];
+        return unpackSky(light[index(localX, y, localZ)]);
     }
 
     // Return whether sky light changed; LightEngine is responsible for mesh invalidation.
@@ -116,10 +115,11 @@ public final class Chunk {
             return false;
         }
         int index = index(localX, y, localZ);
-        if (skyLight[index] == (byte) value) {
+        checkLightLevel(value);
+        if (unpackSky(light[index]) == value) {
             return false;
         }
-        skyLight[index] = (byte) value;
+        light[index] = (byte) ((light[index] & 0xf0) | value);
         return true;
     }
 
@@ -127,7 +127,7 @@ public final class Chunk {
         if (!inBounds(localX, y, localZ)) {
             return 0;
         }
-        return blockLight[index(localX, y, localZ)];
+        return unpackBlock(light[index(localX, y, localZ)]);
     }
 
     // Return whether block light changed; LightEngine is responsible for mesh invalidation.
@@ -136,11 +136,33 @@ public final class Chunk {
             return false;
         }
         int index = index(localX, y, localZ);
-        if (blockLight[index] == (byte) value) {
+        checkLightLevel(value);
+        if (unpackBlock(light[index]) == value) {
             return false;
         }
-        blockLight[index] = (byte) value;
+        light[index] = (byte) ((light[index] & 0x0f) | (value << 4));
         return true;
+    }
+
+    static int unpackSky(byte light) {
+        return light & 0x0f;
+    }
+
+    static int unpackBlock(byte light) {
+        return (light & 0xff) >>> 4;
+    }
+
+    private static void checkLightLevel(int value) {
+        if (value < 0 || value > LightEngine.MAX_LIGHT) {
+            throw new IllegalArgumentException("Invalid light level: " + value);
+        }
+    }
+
+    // Copy a contiguous X span without exposing mutable light storage to mesh workers.
+    void copyRow(int x, int y, int z, int length, short[] blocksOut, byte[] lightOut, int offset) {
+        int start = index(x, y, z);
+        System.arraycopy(blocks, start, blocksOut, offset, length);
+        System.arraycopy(light, start, lightOut, offset, length);
     }
 
     public boolean isMeshDirty() {
