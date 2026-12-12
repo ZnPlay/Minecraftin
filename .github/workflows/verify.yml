@@ -14,6 +14,7 @@ permissions:
   contents: read
 
 jobs:
+  # Test each operating system with both JDK versions, even if another combination fails.
   build:
     name: ${{ matrix.os }} / JDK ${{ matrix.java }}
     runs-on: ${{ matrix.os }}
@@ -24,6 +25,7 @@ jobs:
         os: [ubuntu-24.04, macos-15]
         java: ['17', '21']
     steps:
+      # Each action uses a fixed commit SHA, and the version beside it identifies the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -43,6 +45,7 @@ jobs:
           echo 'Desktop graphics are not run by this build job.' > build/verification/scope.txt
       - name: Test, build and verify application packages
         run: ./gradlew --no-daemon test build installDist verifyDistributionNotices
+      # Keep any available reports even if the build or tests fail.
       - name: Preserve results for this commit and platform
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -54,6 +57,7 @@ jobs:
             build/test-results/
           retention-days: 30
 
+  # Only a manual run with graphics enabled opens a desktop OpenGL window.
   graphics:
     name: Optional macOS ARM64 desktop smoke
     if: github.event_name == 'workflow_dispatch' && inputs.graphics
@@ -77,6 +81,7 @@ jobs:
           uname -sm > build/verification/platform.txt
           set -o pipefail
           ./gradlew --no-daemon graphicsSmokeTest 2>&1 | tee build/verification/graphics.txt
+      # Save the graphics log separately so a build result cannot be mistaken for a graphics test.
       - name: Preserve the actual graphics result
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

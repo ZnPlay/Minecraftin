@@ -3,7 +3,9 @@ package com.minecraftin.clone.game;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
+// This test checks the memory estimate for chunks and the limits that trigger a warning.
 final class ResourceBudgetTest {
+    // Raise chunk count, heap usage and save time to their warning thresholds one at a time.
     @Test
     void prototypeBudgetAccountsForPayloadAndWarnsOnAnyResource() {
         assertEquals(96 * 1024, ResourceBudget.CHUNK_PAYLOAD_BYTES);

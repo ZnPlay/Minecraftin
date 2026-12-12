@@ -3,8 +3,9 @@ package com.minecraftin.clone.world;
 import com.minecraftin.clone.render.AtlasTiles;
 import java.util.Locale;
 
-// Persist explicit block IDs, never enum ordinals; do not renumber or reuse IDs without a save
-// migration.
+// Each block type defines how the block looks and interacts with the world.
+// Saves use explicit IDs because a block's position in the enum can change.
+// Renumbering or reusing an ID requires converting existing saves.
 public enum BlockType {
 
     AIR(0, false, false, 0, 0, 0),
@@ -22,8 +23,7 @@ public enum BlockType {
 
     LOG(6, true, true, AtlasTiles.LOG_SIDE, AtlasTiles.LOG_TOP, AtlasTiles.LOG_TOP),
 
-    // Leaves block movement but allow attenuated light; their current texture pixels are fully
-    // opaque.
+    // Leaves block movement and let some light through even though their texture is opaque.
     LEAVES(7, true, false, AtlasTiles.LEAVES, AtlasTiles.LEAVES, AtlasTiles.LEAVES),
 
     COBBLESTONE(8, true, true, AtlasTiles.COBBLE, AtlasTiles.COBBLE, AtlasTiles.COBBLE),
@@ -50,7 +50,7 @@ public enum BlockType {
 
     PURPLE_BLOCK(19, true, true, AtlasTiles.PURPLE_BLOCK, AtlasTiles.PURPLE_BLOCK, AtlasTiles.PURPLE_BLOCK),
 
-    // Selectable wool colors share full-cube behavior.
+    // All wool colors fill a whole block.
     WHITE_WOOL(20, true, true, AtlasTiles.WHITE_WOOL, AtlasTiles.WHITE_WOOL, AtlasTiles.WHITE_WOOL),
     LIGHT_GRAY_WOOL(21, true, true, AtlasTiles.LIGHT_GRAY_WOOL, AtlasTiles.LIGHT_GRAY_WOOL, AtlasTiles.LIGHT_GRAY_WOOL),
     GRAY_WOOL(22, true, true, AtlasTiles.GRAY_WOOL, AtlasTiles.GRAY_WOOL, AtlasTiles.GRAY_WOOL),
@@ -101,8 +101,7 @@ public enum BlockType {
     GLOWSTONE(57, true, true, AtlasTiles.GLOWSTONE, AtlasTiles.GLOWSTONE, AtlasTiles.GLOWSTONE),
     SEA_LANTERN(58, true, true, AtlasTiles.SEA_LANTERN, AtlasTiles.SEA_LANTERN, AtlasTiles.SEA_LANTERN),
 
-    // The creative palette exposes base entries; placement converts directional blocks to world
-    // variants.
+    // Players select the base block and placement chooses the matching direction.
     OAK_STAIRS(59, true, true, AtlasTiles.PLANKS, AtlasTiles.PLANKS, AtlasTiles.PLANKS),
     OAK_STAIRS_NORTH(60, true, true, AtlasTiles.PLANKS, AtlasTiles.PLANKS, AtlasTiles.PLANKS),
     OAK_STAIRS_EAST(61, true, true, AtlasTiles.PLANKS, AtlasTiles.PLANKS, AtlasTiles.PLANKS),
@@ -133,7 +132,7 @@ public enum BlockType {
     CHEST(85, true, true, AtlasTiles.CHEST_SIDE, AtlasTiles.CHEST_TOP, AtlasTiles.CHEST_TOP),
     BOOKSHELF(86, true, true, AtlasTiles.BOOKSHELF, AtlasTiles.PLANKS, AtlasTiles.PLANKS),
 
-    // Append open-state IDs without changing IDs already stored in existing saves.
+    // Open doors and trapdoors have separate IDs so old saves still represent closed blocks correctly.
     OAK_DOOR_NORTH_OPEN_BOTTOM(87, true, false, AtlasTiles.OAK_DOOR_LOWER, AtlasTiles.OAK_DOOR_LOWER, AtlasTiles.OAK_DOOR_LOWER),
     OAK_DOOR_NORTH_OPEN_TOP(88, true, false, AtlasTiles.OAK_DOOR_UPPER, AtlasTiles.OAK_DOOR_UPPER, AtlasTiles.OAK_DOOR_UPPER),
     OAK_DOOR_EAST_OPEN_BOTTOM(89, true, false, AtlasTiles.OAK_DOOR_LOWER, AtlasTiles.OAK_DOOR_LOWER, AtlasTiles.OAK_DOOR_LOWER),
@@ -144,9 +143,8 @@ public enum BlockType {
     OAK_DOOR_WEST_OPEN_TOP(94, true, false, AtlasTiles.OAK_DOOR_UPPER, AtlasTiles.OAK_DOOR_UPPER, AtlasTiles.OAK_DOOR_UPPER),
     OAK_TRAPDOOR_OPEN(95, true, false, AtlasTiles.OAK_TRAPDOOR, AtlasTiles.OAK_TRAPDOOR, AtlasTiles.OAK_TRAPDOOR),
 
-    // Sources use WATER; simulation writes flowing states with strength 7 down to 1.
-    // Strength controls propagation, not visible surface height; all water states currently use
-    // full-cube geometry.
+    // Water sources use WATER, while flowing water has a strength from 1 to 7.
+    // Strength controls how far water spreads, but every water state fills a full cube on screen.
     WATER_FLOW_7(96, false, false, AtlasTiles.WATER, AtlasTiles.WATER, AtlasTiles.WATER),
     WATER_FLOW_6(97, false, false, AtlasTiles.WATER, AtlasTiles.WATER, AtlasTiles.WATER),
     WATER_FLOW_5(98, false, false, AtlasTiles.WATER, AtlasTiles.WATER, AtlasTiles.WATER),
@@ -155,13 +153,13 @@ public enum BlockType {
     WATER_FLOW_2(101, false, false, AtlasTiles.WATER, AtlasTiles.WATER, AtlasTiles.WATER),
     WATER_FLOW_1(102, false, false, AtlasTiles.WATER, AtlasTiles.WATER, AtlasTiles.WATER);
 
-    // Index persisted IDs separately from ordinal-based runtime caches.
+    // Look up saved blocks by their stable IDs.
     private static final BlockType[] BY_ID;
 
     // Cache display names so HUD updates do not repeatedly split and capitalize enum names.
     private static final String[] DISPLAY_NAMES;
 
-    // Cache full-cube classification for frequent mesher queries.
+    // Store which blocks fill a cube so the mesh builder can check them quickly.
     private static final boolean[] FULL_CUBE_FLAGS;
 
     // Cache block categories used frequently by interaction and collision code.
@@ -171,7 +169,7 @@ public enum BlockType {
     private static final boolean[] TRAPDOOR_FLAGS;
     private static final boolean[] LADDER_FLAGS;
 
-    // Cache emission and attenuation for lighting propagation.
+    // Store how much light each block emits and how much it absorbs.
     private static final int[] LIGHT_EMISSION;
     private static final int[] LIGHT_OPACITY;
 
@@ -216,7 +214,7 @@ public enum BlockType {
             new BlockBounds(0.5f, 0.5f, 0.0f, 1.0f, 1.0f, 1.0f)
     };
 
-    // Expose placeable base entries in the palette; placement chooses directional variants.
+    // List each placeable block once, leaving its direction and state to the game.
     private static final BlockType[] CREATIVE_PALETTE = {
             GRASS, DIRT, STONE, COBBLESTONE, SAND, SNOW, WATER, GLASS, BEDROCK,
             LOG, PLANKS, BIRCH_PLANKS, SPRUCE_PLANKS, DARK_OAK_PLANKS, LEAVES, OAK_STAIRS, OAK_SLAB, STONE_SLAB,
@@ -232,8 +230,7 @@ public enum BlockType {
             RED_BLOCK, ORANGE_BLOCK, YELLOW_BLOCK, GREEN_BLOCK, BLUE_BLOCK, PURPLE_BLOCK
     };
 
-    // Initialize FULL_CUBE_FLAGS before LIGHT_OPACITY because computeLightOpacity() calls
-    // isFullCube().
+    // Build FULL_CUBE_FLAGS first because computeLightOpacity() reads them through isFullCube().
     static {
         int maxId = 0;
         BlockType[] types = values();
@@ -248,8 +245,7 @@ public enum BlockType {
             BY_ID[type.id] = type;
         }
 
-        // Use stable IDs for saves and ordinals only for runtime caches; these indices are not
-        // interchangeable.
+        // Use the enum order for these in-memory lookups because only the save format needs stable IDs.
         DISPLAY_NAMES = new String[types.length];
         for (BlockType type : types) {
             DISPLAY_NAMES[type.ordinal()] = type.computeDisplayName();
@@ -290,11 +286,10 @@ public enum BlockType {
 
     private final int id;
 
-    // Whether this block can provide solid support; actual player collisions use collisionBoxes().
+    // This flag indicates solid support, while collisionBoxes() defines where the player can move.
     private final boolean solid;
 
-    // Opacity classification affects face culling; light attenuation also depends on full-cube
-    // shape.
+    // Opacity helps decide which faces to hide, and the block's shape also affects light loss.
     private final boolean opaque;
 
     private final int sideTile;
@@ -303,6 +298,7 @@ public enum BlockType {
 
     private final int bottomTile;
 
+    // Keep the saved ID separate from the tile numbers used for the sides, top and bottom.
     BlockType(int id, boolean solid, boolean opaque, int sideTile, int topTile, int bottomTile) {
         this.id = id;
         this.solid = solid;
@@ -324,11 +320,14 @@ public enum BlockType {
         return opaque;
     }
 
+    // The mesh builder uses this flag to decide whether to keep a neighboring cube's face.
+    // Leaves have this flag even though their texture is opaque.
+    // The separate isTranslucent() check determines whether colors blend.
     public boolean isTransparent() {
         return !opaque;
     }
 
-    // Only water and glass use alpha blending; isTransparent() alone does not select this pass.
+    // Only water and glass blend with the colors behind them, even though other blocks let light through.
     public boolean isTranslucent() {
         return isWaterBlock() || this == GLASS;
     }
@@ -337,6 +336,7 @@ public enum BlockType {
         return this == WATER || isFlowingWater();
     }
 
+    // Exclude sources so the simulation can remove unsupported flows without draining a source.
     public boolean isFlowingWater() {
         return switch (this) {
             case WATER_FLOW_7, WATER_FLOW_6, WATER_FLOW_5, WATER_FLOW_4,
@@ -345,7 +345,7 @@ public enum BlockType {
         };
     }
 
-    // Simulation strength is 8 for sources, 7-1 for flowing water, and 0 for other blocks.
+    // Sources have strength 8, flowing water has strength 1 to 7, and other blocks have strength 0.
     public int waterStrength() {
         return switch (this) {
             case WATER -> 8;
@@ -381,8 +381,7 @@ public enum BlockType {
         return DISPLAY_NAMES[ordinal()];
     }
 
-    // Compute each display name once; internal directional and state variants share the base block
-    // name.
+    // Give every direction and state of a block the same name in the inventory.
     private String computeDisplayName() {
         return switch (this) {
             case GRASS -> "Grass Block";
@@ -411,7 +410,7 @@ public enum BlockType {
         };
     }
 
-    // Choose the material by face; furnaces currently keep their front on NORTH.
+    // Choose a texture for the requested face, with the furnace front always facing north.
     public int tileForFace(Face face) {
         if (this == FURNACE && face == Face.NORTH) {
             return AtlasTiles.FURNACE_FRONT;
@@ -423,8 +422,7 @@ public enum BlockType {
         };
     }
 
-    // Unknown or out-of-range IDs return AIR; the save loader must validate IDs before accepting
-    // them.
+    // Unknown IDs return AIR, so the save loader must check that each result matches the stored ID.
     public static BlockType byId(int id) {
         if (id < 0 || id >= BY_ID.length) {
             return AIR;
@@ -443,17 +441,18 @@ public enum BlockType {
         return FULL_CUBE_FLAGS[ordinal()];
     }
 
-    // Emitted block light level, from 0 to 15.
+    // Return the light level this block produces, from 0 to 15.
     public int lightEmission() {
         return LIGHT_EMISSION[ordinal()];
     }
 
-    // Light attenuation through this block; 15 stops incoming light.
-    // Propagation still loses at least one level except for downward full-strength sky light.
+    // An opacity of 15 stops incoming light.
+    // Light loses at least one level per step unless full sky light travels straight down.
     public int lightOpacity() {
         return LIGHT_OPACITY[ordinal()];
     }
 
+    // Torches emit one level less light than glowstone and sea lanterns.
     private int computeLightEmission() {
         return switch (this) {
             case TORCH -> 14;
@@ -462,6 +461,7 @@ public enum BlockType {
         };
     }
 
+    // Water and leaves dim light, while only opaque full cubes stop it completely.
     private int computeLightOpacity() {
         if (isWaterBlock()) {
             return 2;
@@ -472,6 +472,8 @@ public enum BlockType {
         return isOpaque() && isFullCube() ? 15 : 0;
     }
 
+    // The mesh builder treats every type missing from this list as a full cube.
+    // For a partial block, add a case returning false here and define its shape in computeRenderBoxes().
     private boolean computeIsFullCube() {
         return switch (this) {
             case AIR, OAK_STAIRS, OAK_STAIRS_NORTH, OAK_STAIRS_EAST, OAK_STAIRS_SOUTH, OAK_STAIRS_WEST,
@@ -486,11 +488,12 @@ public enum BlockType {
         };
     }
 
-    // Treat all door orientations and open/closed halves as one interaction category.
+    // Treat both halves of a door as the same kind of object when the player interacts with it.
     public boolean isDoorBlock() {
         return DOOR_FLAGS[ordinal()];
     }
 
+    // Include the palette entry as well as every direction and state of a placed door.
     private boolean computeIsDoorBlock() {
         return switch (this) {
             case OAK_DOOR, OAK_DOOR_NORTH_BOTTOM, OAK_DOOR_NORTH_TOP, OAK_DOOR_EAST_BOTTOM, OAK_DOOR_EAST_TOP,
@@ -507,6 +510,7 @@ public enum BlockType {
         return DOOR_TOP_FLAGS[ordinal()];
     }
 
+    // Match the upper half of both open and closed doors.
     private boolean computeIsDoorTop() {
         return switch (this) {
             case OAK_DOOR_NORTH_TOP, OAK_DOOR_EAST_TOP, OAK_DOOR_SOUTH_TOP, OAK_DOOR_WEST_TOP,
@@ -516,11 +520,12 @@ public enum BlockType {
         };
     }
 
-    // Report whether a door half is open, regardless of its orientation or top/bottom position.
+    // Use this flag to decide whether an interaction should open or close a door.
     public boolean isDoorOpen() {
         return DOOR_OPEN_FLAGS[ordinal()];
     }
 
+    // Both halves of an open door count as open, regardless of direction.
     private boolean computeIsDoorOpen() {
         return switch (this) {
             case OAK_DOOR_NORTH_OPEN_BOTTOM, OAK_DOOR_NORTH_OPEN_TOP, OAK_DOOR_EAST_OPEN_BOTTOM,
@@ -530,7 +535,7 @@ public enum BlockType {
         };
     }
 
-    // Trapdoors have only closed and fixed-direction open variants.
+    // A trapdoor lies flat when closed and stands along the north edge when open.
     public boolean isTrapdoorBlock() {
         return TRAPDOOR_FLAGS[ordinal()];
     }
@@ -539,8 +544,7 @@ public enum BlockType {
         return this == OAK_TRAPDOOR || this == OAK_TRAPDOOR_OPEN;
     }
 
-    // Ladders have no collision boxes, but climbing and rendering still use their directional
-    // variants.
+    // Players can climb through a ladder, and its direction determines where it appears.
     public boolean isLadderBlock() {
         return LADDER_FLAGS[ordinal()];
     }
@@ -550,16 +554,18 @@ public enum BlockType {
                 || this == LADDER_WEST;
     }
 
-    // Call only for a trapdoor; the caller must reject a new shape that would overlap the player.
+    // For a trapdoor, return the opposite state so the caller can check for collisions before applying it.
     public BlockType toggledTrapdoorVariant() {
         return this == OAK_TRAPDOOR ? OAK_TRAPDOOR_OPEN : OAK_TRAPDOOR;
     }
 
+    // Return the BlockType for this door half in the opposite state without changing the world.
+    // The caller must write both halves back to the world.
     public BlockType toggledDoorVariant() {
         return isDoorOpen() ? closedDoorVariant() : openedDoorVariant();
     }
 
-    // Convert directional closed-door states to open states; leave unrelated values unchanged.
+    // Return the open variant with the same direction and the same top or bottom position.
     private BlockType openedDoorVariant() {
         return switch (this) {
             case OAK_DOOR_NORTH_BOTTOM -> OAK_DOOR_NORTH_OPEN_BOTTOM;
@@ -574,7 +580,7 @@ public enum BlockType {
         };
     }
 
-    // Convert open-door states to closed states; leave unrelated values unchanged.
+    // Return the closed variant for an open door half and leave other block types unchanged.
     private BlockType closedDoorVariant() {
         return switch (this) {
             case OAK_DOOR_NORTH_OPEN_BOTTOM -> OAK_DOOR_NORTH_BOTTOM;
@@ -589,12 +595,13 @@ public enum BlockType {
         };
     }
 
-    // OAK_DOOR is a palette entry; placement writes two directional halves.
+    // Placing the OAK_DOOR palette entry creates two door halves facing the same way.
     public boolean placesAsDoor() {
         return this == OAK_DOOR;
     }
 
-    // Facing indices match Game: 0 = north, 1 = east, 2 = south, 3 = west.
+    // Choose the stairs, door bottom, or ladder for the requested direction.
+    // Game numbers north, east, south, and west from 0 to 3 in that order.
     public BlockType placedVariantForFacing(int facing) {
         return switch (this) {
             case OAK_STAIRS -> switch (facing) {
@@ -624,8 +631,7 @@ public enum BlockType {
         };
     }
 
-    // Find the paired half with the same orientation and state for synchronized interaction or
-    // removal.
+    // Find the opposite half with the same direction and state so both halves can change together.
     public BlockType matchingDoorHalf() {
         return switch (this) {
             case OAK_DOOR_NORTH_BOTTOM -> OAK_DOOR_NORTH_TOP;
@@ -648,12 +654,13 @@ public enum BlockType {
         };
     }
 
-    // Return shared collision boxes; air, water, ladders, and torches do not block the player.
-    // Callers must not replace entries in the cached array.
+    // Treat this shared array as read-only because all blocks of this type use it for collision checks.
     public BlockBounds[] collisionBoxes() {
         return COLLISION_BOXES[ordinal()];
     }
 
+    // Air, water, ladders, and torches let the player pass through.
+    // Other blocks use the same boxes for movement and drawing.
     private BlockBounds[] computeCollisionBoxes() {
         if (this == AIR || isWaterBlock() || computeIsLadderBlock() || this == TORCH) {
             return EMPTY_BOUNDS;
@@ -661,15 +668,14 @@ public enum BlockType {
         return computeRenderBoxes();
     }
 
-    // Return shared render geometry, also used by targeting; callers must not replace array
-    // entries.
+    // Drawing and targeting both use these boxes, so callers must leave the shared array unchanged.
     public BlockBounds[] renderBoxes() {
         return RENDER_BOXES[ordinal()];
     }
 
+    // Choose the boxes for this shape and direction, using a full cube by default.
     private BlockBounds[] computeRenderBoxes() {
-        // Open doors rotate to an adjacent thin face; keep the orientation convention aligned with
-        // Game.
+        // Opening a door rotates its thin panel to the adjacent side of the cell.
         return switch (this) {
             case AIR -> EMPTY_BOUNDS;
             case OAK_STAIRS, OAK_STAIRS_NORTH -> STAIRS_NORTH_BOUNDS;
@@ -697,6 +703,7 @@ public enum BlockType {
         };
     }
 
+    // Choose the lower half of a closed door, using north as the default direction.
     public static BlockType doorBottomForFacing(int facing) {
         return switch (facing) {
             case 1 -> OAK_DOOR_EAST_BOTTOM;
@@ -706,8 +713,8 @@ public enum BlockType {
         };
     }
 
-    // Facing identifies the cell side holding the ladder, not the outward normal of the block that
-    // was clicked.
+    // The facing determines which side of the ladder's own cell holds its model.
+    // Placement allows that side to face an empty cell.
     public static BlockType ladderForFacing(int facing) {
         return switch (facing) {
             case 1 -> LADDER_EAST;
@@ -717,6 +724,7 @@ public enum BlockType {
         };
     }
 
+    // Turn enum names such as STONE_BRICKS into readable labels such as "Stone Bricks".
     private static String titleCaseFromEnum(String enumName) {
         String[] words = enumName.toLowerCase(Locale.ROOT).split("_");
         StringBuilder out = new StringBuilder(enumName.length() + 4);

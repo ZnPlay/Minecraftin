@@ -3,7 +3,8 @@ package com.minecraftin.clone.world;
 import com.minecraftin.clone.config.GameConfig;
 import java.util.Arrays;
 
-// Store one chunk's blocks, lighting, and dirty flags; World coordinates changes across chunks.
+// A chunk stores blocks and light and tracks when it needs a new mesh or a save.
+// The World class handles changes that affect more than one chunk.
 public final class Chunk {
     static final int BLOCK_COUNT = GameConfig.CHUNK_SIZE * GameConfig.CHUNK_HEIGHT * GameConfig.CHUNK_SIZE;
     public static final int ARRAY_PAYLOAD_BYTES = BLOCK_COUNT * (Short.BYTES + Byte.BYTES);
@@ -15,19 +16,20 @@ public final class Chunk {
     // Reuse a stable value key when looking up this chunk in renderer maps.
     private final ChunkPos pos;
 
-    // Store blocks with X varying fastest, then Z, then Y; the save format uses this exact order.
+    // The save format stores blocks in rows along X, then advances Z and finally Y.
     private final short[] blocks;
 
-    // Sky occupies the low four bits and block light the high four. Both are rebuilt on load.
+    // Each byte stores sky light in the low four bits and block light in the high four.
+    // Loading a world rebuilds both light levels from its blocks.
     private final byte[] light;
 
-    // Rebuild geometry after block or sampled neighbor-light changes.
+    // Rebuild the mesh when blocks or light samples from nearby cells change.
     private boolean meshDirty = true;
 
-    // Track unsaved block changes, including water simulation changes; successful saves clear this
-    // flag.
+    // Block edits, including water flow, stay marked as unsaved until a save succeeds.
     private boolean modified;
 
+    // Start with an empty, unlit chunk only after checking its coordinates.
     public Chunk(int chunkX, int chunkZ) {
         WorldBounds.requireChunk(chunkX, chunkZ);
         this.chunkX = chunkX;
@@ -58,9 +60,9 @@ public final class Chunk {
         return chunkZ * GameConfig.CHUNK_SIZE;
     }
 
-    // Expose live storage for persistence and controlled bulk setup.
-    // Direct writes bypass dirty flags, light updates, and water scheduling; runtime edits should
-    // use World.setBlock().
+    // Loading and saving use the live array of block IDs.
+    // Direct writes skip change tracking, lighting updates, and water scheduling.
+    // Use World.setBlock() for edits during play.
     public short[] rawBlocks() {
         return blocks;
     }
@@ -73,7 +75,8 @@ public final class Chunk {
         return BlockType.byId(blocks[index(localX, y, localZ)]);
     }
 
-    // Ignore out-of-bounds or unchanged writes; changed writes mark this chunk dirty and modified.
+    // Ignore writes outside the chunk and writes that leave the block unchanged.
+    // A new block ID marks the chunk for a mesh rebuild and a save.
     public void set(int localX, int y, int localZ, BlockType type) {
         if (!inBounds(localX, y, localZ)) {
             return;
@@ -93,8 +96,7 @@ public final class Chunk {
         modified = true;
     }
 
-    // Write an ID without updating lighting or dirty flags; bulk callers must restore the required
-    // state afterward.
+    // Write a block ID during bulk setup and leave lighting and change tracking to the caller.
     public void setRaw(int localX, int y, int localZ, short blockId) {
         if (!inBounds(localX, y, localZ)) {
             return;
@@ -102,6 +104,7 @@ public final class Chunk {
         blocks[index(localX, y, localZ)] = blockId;
     }
 
+    // Return zero for sky light outside this chunk and let the caller handle neighboring chunks.
     public int skyLight(int localX, int y, int localZ) {
         if (!inBounds(localX, y, localZ)) {
             return 0;
@@ -109,7 +112,7 @@ public final class Chunk {
         return unpackSky(light[index(localX, y, localZ)]);
     }
 
-    // Return whether sky light changed; LightEngine is responsible for mesh invalidation.
+    // Change only the sky light and tell LightEngine whether any meshes may need rebuilding.
     public boolean setSkyLight(int localX, int y, int localZ, int value) {
         if (!inBounds(localX, y, localZ)) {
             return false;
@@ -123,6 +126,7 @@ public final class Chunk {
         return true;
     }
 
+    // Return zero for block light outside this chunk.
     public int blockLight(int localX, int y, int localZ) {
         if (!inBounds(localX, y, localZ)) {
             return 0;
@@ -130,7 +134,7 @@ public final class Chunk {
         return unpackBlock(light[index(localX, y, localZ)]);
     }
 
-    // Return whether block light changed; LightEngine is responsible for mesh invalidation.
+    // Change only the block light and tell LightEngine whether any meshes may need rebuilding.
     public boolean setBlockLight(int localX, int y, int localZ, int value) {
         if (!inBounds(localX, y, localZ)) {
             return false;
@@ -158,37 +162,46 @@ public final class Chunk {
         }
     }
 
-    // Copy a contiguous X span without exposing mutable light storage to mesh workers.
+    // Copy a row along X so mesh workers can read the data without sharing live arrays.
     void copyRow(int x, int y, int z, int length, short[] blocksOut, byte[] lightOut, int offset) {
         int start = index(x, y, z);
         System.arraycopy(blocks, start, blocksOut, offset, length);
         System.arraycopy(light, start, lightOut, offset, length);
     }
 
+    // Return true when the renderer needs a fresh snapshot of the blocks and lighting.
+    // A false result can mean a new mesh is still being built while the GPU draws the old one.
     public boolean isMeshDirty() {
         return meshDirty;
     }
 
+    // Request a new snapshot even for a lighting change that leaves the saved block data untouched.
     public void markMeshDirty() {
         meshDirty = true;
     }
 
+    // The renderer clears this flag after taking a snapshot, before sending it to a worker.
+    // Any later change can then flag that snapshot as outdated before upload.
     public void clearMeshDirty() {
         meshDirty = false;
     }
 
+    // Report unsaved block edits independently of whether the renderer needs a new mesh.
     public boolean isModified() {
         return modified;
     }
 
+    // Clear the record of pending block edits without changing the state of the mesh.
     public void clearModified() {
         modified = false;
     }
 
+    // Store X positions next to each other so the renderer can copy an entire row at once.
     private int index(int localX, int y, int localZ) {
         return (y * GameConfig.CHUNK_SIZE + localZ) * GameConfig.CHUNK_SIZE + localX;
     }
 
+    // Check local coordinates before indexing so an out-of-range X cannot spill into the next row.
     private boolean inBounds(int localX, int y, int localZ) {
         return localX >= 0
                 && localX < GameConfig.CHUNK_SIZE

@@ -8,9 +8,11 @@ import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests trace a line through the world to check which block surface the player can select.
 final class RaycastTest {
     @TempDir Path tempDir;
 
+    // Aim above the slab so the ray reaches the stone behind it.
     @Test
     void rayPassesThroughEmptyHalfOfSlab() {
         World world = new World(tempDir.resolve("world.dat"), 123);
@@ -22,6 +24,7 @@ final class RaycastTest {
         assertEquals(1.5f, hit.distance());
     }
 
+    // A direction vector of length two should still give the distance to the slab's top in blocks.
     @Test
     void slabTopUsesItsActualSurfaceAndDistance() {
         World world = new World(tempDir.resolve("world.dat"), 123);
@@ -32,6 +35,7 @@ final class RaycastTest {
         assertEquals(1, hit.normalY());
     }
 
+    // Aim above the fence's own cell and check that the hit still points to its base cell.
     @Test
     void fenceCanBeSelectedAboveItsCell() {
         World world = new World(tempDir.resolve("world.dat"), 123);
@@ -42,6 +46,7 @@ final class RaycastTest {
         assertEquals(0.875f, hit.distance());
     }
 
+    // Invalid rays must return no hit before the world loads any terrain.
     @Test
     void invalidRayDoesNotGenerateChunks() {
         World world = new World(tempDir.resolve("world.dat"), 123);

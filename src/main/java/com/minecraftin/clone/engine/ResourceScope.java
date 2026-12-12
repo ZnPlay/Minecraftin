@@ -2,21 +2,23 @@ package com.minecraftin.clone.engine;
 
 import java.util.ArrayDeque;
 
-// Close registered resources in reverse order, even if cleanup fails.
-// Report the first cleanup failure and retain later failures as suppressed exceptions.
+// Track resources together so cleanup can still run if setup fails partway.
 public final class ResourceScope implements AutoCloseable {
     private final ArrayDeque<AutoCloseable> resources = new ArrayDeque<>();
 
+    // Register a resource for cleanup and return it for immediate use.
     public <T extends AutoCloseable> T add(T resource) {
         resources.push(resource);
         return resource;
     }
 
-    // Transfer ownership to the caller without closing resources; otherwise close() releases them.
+    // After setup succeeds, let the caller take over cleanup without closing any resources.
     public void release() {
         resources.clear();
     }
 
+    // Close resources in reverse order and keep going if one fails.
+    // Report the first failure and attach later failures as suppressed exceptions.
     @Override
     public void close() {
         Throwable failure = null;

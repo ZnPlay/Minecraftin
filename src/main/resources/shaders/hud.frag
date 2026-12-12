@@ -7,7 +7,8 @@ uniform sampler2D uAtlas;
 
 out vec4 FragColor;
 
-// Multiply atlas samples by vertex color; solid HUD geometry samples the white tile.
+// Tint the texture with the vertex color.
+// For solid shapes the HUD samples a white tile, leaving the vertex color unchanged.
 void main() {
     FragColor = texture(uAtlas, vUV) * vColor;
 }

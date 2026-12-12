@@ -1,6 +1,6 @@
 package com.minecraftin.clone.world;
 
-// A hit on block render geometry; the normal points outward for an entry from outside.
+// A ray hit records the block and the outward direction of the face the ray entered.
 // A ray starting inside a box can return distance zero with a zero normal.
 public record RaycastHit(
                 int x,
@@ -15,7 +15,7 @@ public record RaycastHit(
 
                 int normalZ,
 
-                // Distance in world units; World.raycast normalizes the supplied direction.
+                // World.raycast normalizes the ray direction so distance is measured in blocks.
                 float distance,
 
                 BlockType block) {

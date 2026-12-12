@@ -1,7 +1,7 @@
 package com.minecraftin.clone.world;
 
-// Block-local axis-aligned bounds, usually within [0, 1]; fence posts extend to Y = 1.5.
-// A block can contain several boxes, as with stairs and fences.
+// Each box uses coordinates relative to the block's origin.
+// Stairs and fences use several boxes, and fence posts reach 1.5 blocks high.
 public record BlockBounds(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
 
     // Translate to world coordinates and require overlap on all three axes.

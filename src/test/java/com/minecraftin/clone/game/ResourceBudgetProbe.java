@@ -8,8 +8,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-// A bounded exploration measurement, separate from unit tests and the player's real save.
+// This standalone probe measures memory use and save times in a temporary world.
 public final class ResourceBudgetProbe {
+    // Place glass at 64 stops along a fixed route and record measurements every eight stops.
+    // Write the report only after reloading the world and finding all 64 edits.
     public static void main(String[] args) throws Exception {
         Path directory = Files.createTempDirectory("minecraftin-resource-probe-");
         Path file = directory.resolve("world.dat");

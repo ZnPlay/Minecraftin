@@ -15,11 +15,14 @@ import java.util.Arrays;
 import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.opengl.GL33C.*;
 
-// Run through graphicsSmokeTest with a desktop OpenGL context; ordinary JUnit tests stay headless.
+// The graphicsSmokeTest task runs these checks in a desktop OpenGL window.
+// The ordinary JUnit tests can run without a display.
 public final class GraphicsSmokeTest {
     private GraphicsSmokeTest() {
     }
 
+    // Render a temporary world, save screenshots and check for OpenGL errors.
+    // Then test transparent surfaces and confirm that at least one chunk reached the graphics card.
     public static void main(String[] args) throws Exception {
         Path output = Path.of("build", "reports", "graphics-smoke");
         Files.createDirectories(output);
@@ -35,6 +38,7 @@ public final class GraphicsSmokeTest {
             World world = resources.add(new World(temporary.resolve("world.dat"), 123));
             world.initialize();
             world.ensureChunksAround(0, 0, 1);
+            // Clear the surrounding terrain so the same row of sample blocks is visible every time.
             for (int z = -1; z <= 1; z++) {
                 for (int x = -1; x <= 1; x++) {
                     Chunk chunk = world.getChunkIfLoaded(x, z);
@@ -85,6 +89,7 @@ public final class GraphicsSmokeTest {
                 }
                 window.swapBuffers();
             }
+            // Capture each inventory page after giving the narrow window time to resize.
             glfwSetWindowSize(window.handle(), 400, 800);
             for (int page = 0; page < HudRenderer.creativeTotalPages(palette.length); page++) {
                 for (int settle = 0; settle < 3; settle++) {
@@ -102,7 +107,7 @@ public final class GraphicsSmokeTest {
                     + ", framebuffer " + window.width() + "x" + window.height());
             CutoutRegressionFixture.run(true);
             TransparencyRegressionFixture.run();
-            // Verify that at least one background chunk result reached the GPU mesh cache.
+            // A frame can render without errors even if no chunk mesh reached the GPU.
             var meshes = WorldRenderer.class.getDeclaredField("chunkMeshes");
             meshes.setAccessible(true);
             int uploaded = ((java.util.Map<?, ?>) meshes.get(renderer)).size();
@@ -116,6 +121,7 @@ public final class GraphicsSmokeTest {
         }
     }
 
+    // Read the current frame before the window swaps buffers and save it as an opaque PNG.
     private static void capture(Path file, int width, int height) throws Exception {
         ByteBuffer pixels = MemoryUtil.memAlloc(width * height * 4);
         try {
@@ -126,7 +132,7 @@ public final class GraphicsSmokeTest {
                     int index = (y * width + x) * 4;
                     int color = 0xFF000000 | (pixels.get(index) & 255) << 16
                             | (pixels.get(index + 1) & 255) << 8 | (pixels.get(index + 2) & 255);
-                    // OpenGL rows start at the bottom; BufferedImage rows start at the top.
+                    // OpenGL counts rows from the bottom while BufferedImage counts from the top.
                     image.setRGB(x, height - y - 1, color);
                 }
             }

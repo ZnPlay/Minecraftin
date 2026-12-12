@@ -5,7 +5,9 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check that the inventory fits the screen and that long messages stay readable.
 class HudLayoutTest {
+    // Click the center of every slot on each page, including empty slots on the last page.
     @Test
     void everyEntryIsVisibleAndClickableAtAllSizesAndDpiScales() {
         int count = BlockType.creativePalette().length;
@@ -22,7 +24,7 @@ class HudLayoutTest {
                     int expected = page * HudRenderer.CREATIVE_SLOTS_PER_PAGE + slot;
                     if (expected >= count) expected = -1;
                     for (int dpi : new int[] {1, 2}) {
-                        // Scaling both cursor coordinates and dimensions preserves the NDC hit.
+                        // Scaling the cursor and window together must select the same slot.
                         assertEquals(expected, HudRenderer.creativeSlotAt((x + 1) * width * dpi / 2,
                                 (1 - y) * height * dpi / 2, width * dpi, height * dpi, page, count));
                     }
@@ -31,6 +33,7 @@ class HudLayoutTest {
         }
     }
 
+    // Wrapping must keep every word in order and fit each line within the 63-character limit.
     @Test
     void longErrorMessagesWrapWithoutLosingTheirText() {
         String message = "Save failed: the world destination is currently unavailable. Press R to retry or Escape to return to the game.";
@@ -40,6 +43,7 @@ class HudLayoutTest {
         assertEquals(java.util.List.of(""), HudRenderer.wrapDebugLine(null));
     }
 
+    // Invalid coordinates, clicks outside the panel and a zero window width should all return -1.
     @Test
     void outsidePanelAndInvalidInputsDoNotSelectBlocks() {
         int count = BlockType.creativePalette().length;

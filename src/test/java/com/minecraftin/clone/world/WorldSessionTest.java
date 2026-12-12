@@ -16,11 +16,14 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+// These tests check that only one session can own a save file, even across Java processes.
 @Timeout(30)
 final class WorldSessionTest {
     @TempDir
     Path temporary;
 
+    // Reject a second session before it can load or save chunks.
+    // The first session must still be able to save a later edit.
     @Test
     void rejectsStaleSessionBeforeLoadAndPreservesSavedChanges() {
         Path file = temporary.resolve("world.dat");
@@ -41,6 +44,8 @@ final class WorldSessionTest {
         assertTrue(Files.exists(temporary.resolve("world.dat.lock")), "A sidecar's existence is not an active lock");
     }
 
+    // Try opening the same world twice in this process, then replace the save file twice.
+    // A separate process must stay blocked until the first session closes.
     @Test
     void secondJvmIsRejectedEvenAfterSameJvmOverlapAttemptAndAtomicSave() throws Exception {
         Path file = temporary.resolve("world.dat");
@@ -55,6 +60,7 @@ final class WorldSessionTest {
         assertEquals("OPEN", runChild(file));
     }
 
+    // Stop the lock holder without running its cleanup and check that another session can save.
     @Test
     void operatingSystemReleasesLockAfterAbruptProcessExit() throws Exception {
         Path file = temporary.resolve("world.dat");
@@ -74,6 +80,8 @@ final class WorldSessionTest {
         }
     }
 
+    // Try both symbolic links and a path containing an extra dot in each Java process.
+    // All paths to the open file should lead to the same lock.
     @Test
     void directoryAndFileSymlinksCannotBypassOwnership() throws Exception {
         Path directoryAlias = temporary.resolve("alias");
@@ -100,6 +108,7 @@ final class WorldSessionTest {
         assertEquals("OPEN", runChild(directoryAlias.resolve("world.dat")));
     }
 
+    // Before the first save, a change in filename case must never release the original session's lock.
     @Test
     void caseAliasesOfAnUnsavedWorldCannotReleaseItsExistingLock() throws Exception {
         Path file = temporary.resolve("case-world.dat");
@@ -116,6 +125,8 @@ final class WorldSessionTest {
         }
     }
 
+    // A failed load must leave the corrupt file intact and prevent the failed session from saving.
+    // After closing that session and deleting the file, another process should be able to open the path.
     @Test
     void initializationFailureReleasesOwnershipAndNeverMakesCorruptSaveWritable() throws Exception {
         Path file = temporary.resolve("world.dat");
@@ -130,6 +141,7 @@ final class WorldSessionTest {
         assertEquals("OPEN", runChild(file));
     }
 
+    // Only an initialized, open session can save, and closing it twice must be harmless.
     @Test
     void saveRequiresLiveOwnershipAndCloseIsIdempotent() {
         World world = new World(temporary.resolve("world.dat"), 123);
@@ -141,6 +153,8 @@ final class WorldSessionTest {
         assertThrows(IllegalStateException.class, world::initialize);
     }
 
+    // Build a classpath from the running test so a second Java process can open the same world.
+    // Use hold mode to keep that process alive while the parent tries to open the file.
     private static Process startChild(Path file, boolean hold) throws Exception {
         String classpath = Stream.of(World.class, Vector3f.class, WorldSessionProcess.class)
                 .map(type -> {
@@ -156,6 +170,7 @@ final class WorldSessionTest {
                 .redirectErrorStream(true).start();
     }
 
+    // Wait up to ten seconds for the child to report whether it acquired the lock.
     private static String awaitLine(Process child) throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(child.getInputStream()));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -164,6 +179,8 @@ final class WorldSessionTest {
         return reader.readLine();
     }
 
+    // Ask another process to open the world once and return its reply after a clean exit.
+    // Stop it if it is still running when the wait ends.
     private static String runChild(Path file) throws Exception {
         Process child = startChild(file, false);
         try {

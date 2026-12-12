@@ -13,13 +13,16 @@ import java.util.Map;
 
 import static org.lwjgl.opengl.GL33C.*;
 
-// Load and link GLSL programs; all OpenGL operations require a current context.
+// Manage an OpenGL program that positions vertices and colors the pixels they cover.
+// Keep the OpenGL context active while using this class.
 public final class ShaderProgram implements AutoCloseable {
     private final int id;
 
-    // Cache uniform locations, including missing ones, to avoid repeated OpenGL lookups.
+    // A uniform is a named shader input shared across a draw call.
+    // Cache its location to avoid asking OpenGL for the same name on every frame.
     private final Map<String, Integer> uniformLocations = new HashMap<>();
 
+    // Link the vertex and fragment shaders into one program and mark both shaders for deletion afterward.
     public ShaderProgram(String vertexResource, String fragmentResource) {
         String vertexSource = loadResource(vertexResource);
         String fragmentSource = loadResource(fragmentResource);
@@ -44,6 +47,7 @@ public final class ShaderProgram implements AutoCloseable {
         }
     }
 
+    // Delete a shader if compilation fails and pass the error back to the caller.
     private static int compile(int type, String source) {
         int shader = glCreateShader(type);
         try {
@@ -59,6 +63,7 @@ public final class ShaderProgram implements AutoCloseable {
         }
     }
 
+    // Read the GLSL source as UTF-8 from the application resources, including inside a packaged JAR.
     private static String loadResource(String resourcePath) {
         try (InputStream inputStream = ShaderProgram.class.getResourceAsStream(resourcePath)) {
             if (inputStream == null) {
@@ -71,10 +76,13 @@ public final class ShaderProgram implements AutoCloseable {
         }
     }
 
+    // Activate this program before setting its uniforms or drawing with it.
     public void use() {
         glUseProgram(id);
     }
 
+    // Set an integer input such as the texture unit number, skipping uniforms the shader does not use.
+    // Set a texture unit or a switch such as the choice between opaque and translucent drawing.
     public void setInt(String name, int value) {
         int location = uniformLocation(name);
 
@@ -83,6 +91,8 @@ public final class ShaderProgram implements AutoCloseable {
         }
     }
 
+    // Set a scalar input such as the fog distance if the shader uses it.
+    // Send a single value such as a fog distance if the shader uses that input.
     public void setFloat(String name, float value) {
         int location = uniformLocation(name);
 
@@ -91,6 +101,8 @@ public final class ShaderProgram implements AutoCloseable {
         }
     }
 
+    // Pass three components together for inputs such as a color or a camera position.
+    // Send three values together for inputs such as a color or the camera position.
     public void setVec3(String name, Vector3f vec) {
         int location = uniformLocation(name);
 
@@ -99,6 +111,7 @@ public final class ShaderProgram implements AutoCloseable {
         }
     }
 
+    // Upload the matrix in the column order shared by JOML and OpenGL.
     public void setMat4(String name, Matrix4f matrix) {
         int location = uniformLocation(name);
 
@@ -115,7 +128,7 @@ public final class ShaderProgram implements AutoCloseable {
         }
     }
 
-    // Cache -1 for uniforms that are absent or optimized out; setters skip those locations.
+    // Cache -1 for missing or unused uniforms so the setters can skip them.
     private int uniformLocation(String name) {
         return uniformLocations.computeIfAbsent(name, key -> glGetUniformLocation(id, key));
     }

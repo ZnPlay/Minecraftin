@@ -8,7 +8,9 @@ import org.lwjgl.glfw.GLFWWindowFocusCallbackI;
 import static org.lwjgl.glfw.GLFW.*;
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check when keyboard, mouse and scroll input should expire.
 final class InputStateTest {
+    // The next frame must start with no leftover scroll input.
     @Test
     void unconsumedScrollDoesNotLeakIntoNextFrame() throws Exception {
         InputState input = new InputState();
@@ -17,6 +19,7 @@ final class InputStateTest {
         assertEquals(0, input.consumeScrollDeltaY());
     }
 
+    // Losing focus must clear both held buttons and presses recorded earlier in the frame.
     @Test
     void losingFocusClearsHeldAndInstantaneousInput() throws Exception {
         InputState input = new InputState();
@@ -29,7 +32,7 @@ final class InputStateTest {
         assertFalse(input.wasMousePressed(0));
     }
 
-    // Invoke callbacks directly so input behavior can be tested without creating a GLFW window.
+    // Read the private callback so tests can send events without opening a GLFW window.
     private static <T> T callback(InputState input, String name, Class<T> type) throws Exception {
         var field = InputState.class.getDeclaredField(name);
         field.setAccessible(true);

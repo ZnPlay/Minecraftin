@@ -2,11 +2,13 @@ package com.minecraftin.clone.world;
 
 import java.nio.file.Path;
 
-// A separate JVM exercises OS lock ownership rather than only Java's overlap detection.
+// This helper opens a world in a separate Java process so tests exercise the operating system's file lock.
 public final class WorldSessionProcess {
     private WorldSessionProcess() {
     }
 
+    // Tell the parent process whether the world opened.
+    // In hold mode, wait for input so the parent can try to open the world while it is locked.
     public static void main(String[] args) throws Exception {
         try (World world = new World(Path.of(args[0]), 123)) {
             try {

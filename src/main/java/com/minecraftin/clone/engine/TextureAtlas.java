@@ -7,11 +7,11 @@ import java.nio.ByteBuffer;
 
 import static org.lwjgl.opengl.GL33C.*;
 
-// Generate block textures in code so the game does not require external image assets.
-// Keep tile indices aligned with AtlasTiles and BlockType.tileForFace().
+// Generate one image (the atlas) containing all the texture tiles used by blocks and the HUD.
+// Keep tile numbers aligned with AtlasTiles and BlockType.tileForFace().
 public final class TextureAtlas implements AutoCloseable {
-    // Tile generators use fixed 16-pixel coordinates; the mipmap limit also assumes a power-of-two
-    // tile size.
+    // The tile patterns assume 16 pixels per side.
+    // The calculation for smaller texture copies also requires a power of two.
     public static final int TILE_SIZE = 16;
 
     public static final int TILES_PER_ROW = 16;
@@ -20,7 +20,7 @@ public final class TextureAtlas implements AutoCloseable {
 
     private static final int HEIGHT = TILE_SIZE * TILES_PER_ROW;
 
-    // Precompute UV bounds for the fixed atlas grid so meshing can use array lookups.
+    // Cache each tile's horizontal (U) and vertical (V) texture coordinates for building meshes.
     private static final int TILE_COUNT = TILES_PER_ROW * TILES_PER_ROW;
     private static final float[] U0 = new float[TILE_COUNT];
     private static final float[] V0 = new float[TILE_COUNT];
@@ -38,6 +38,8 @@ public final class TextureAtlas implements AutoCloseable {
 
     private final int textureId;
 
+    // Upload the atlas and generate smaller copies called mipmaps for distant blocks.
+    // Free the temporary pixel buffer even if the upload fails.
     public TextureAtlas() {
         try (ResourceScope resources = new ResourceScope()) {
             textureId = glGenTextures();
@@ -47,8 +49,7 @@ public final class TextureAtlas implements AutoCloseable {
             try {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                // Stop mipmaps when each tile is one texel; smaller levels would mix neighboring
-                // tiles.
+                // Stop at one pixel per tile so smaller copies cannot mix neighboring tiles.
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, Integer.numberOfTrailingZeros(TILE_SIZE));
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -65,12 +66,14 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Bind the atlas to this texture unit.
+    // The caller must also set the shader's uAtlas input to the same unit number.
     public void bind(int unit) {
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, textureId);
     }
 
-    // Inset each UV edge by one percent of a tile to reduce sampling from adjacent tiles.
+    // Move each texture edge inward by one percent of a tile to avoid sampling its neighbors.
     public static float u0(int tile) {
         return tile >= 0 && tile < TILE_COUNT ? U0[tile] : computeU0(tile);
     }
@@ -108,8 +111,9 @@ public final class TextureAtlas implements AutoCloseable {
         glDeleteTextures(textureId);
     }
 
+    // Paint each tile in its assigned grid cell and write the completed atlas to the upload buffer.
     private void fillAtlas(ByteBuffer buffer) {
-        // Use packed ARGB pixels while generating the atlas; convert to RGBA bytes for upload.
+        // Pack each pixel's opacity and color into one ARGB integer while drawing.
         int[] colors = new int[WIDTH * HEIGHT];
 
         fillGrassSideTile(colors, AtlasTiles.GRASS_SIDE);
@@ -193,7 +197,7 @@ public final class TextureAtlas implements AutoCloseable {
         fillBookshelfTile(colors, AtlasTiles.BOOKSHELF, 0xA56C32, 0x3D5D9A);
         fillSolidTile(colors, AtlasTiles.WHITE, 0xFFFFFF);
 
-        // Upload bytes in RGBA order even though the temporary pixel array uses packed ARGB.
+        // Move the opacity byte from the first position to the last because OpenGL expects RGBA here.
         for (int y = 0; y < HEIGHT; y++) {
             for (int x = 0; x < WIDTH; x++) {
                 int argb = colors[y * WIDTH + x];
@@ -207,6 +211,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Vary the grass fringe in pairs of columns to create an uneven border with the dirt.
     private void fillGrassSideTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -230,6 +235,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Scatter lighter green patches across the grass in two-by-two squares.
     private void fillGrassTopTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -246,6 +252,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Use the same soil coloring routine for plain dirt and the ground beneath the grass fringe.
     private void fillDirtTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -257,6 +264,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Mix small flecks of stone and dark soil into the larger brown patches.
     private int dirtColor(int tile, int x, int y) {
         float blend = blockyBlend(tile, x, y);
         int color = mix(0x8A5A32, 0x5F3B21, blend);
@@ -270,6 +278,7 @@ public final class TextureAtlas implements AutoCloseable {
         return color;
     }
 
+    // Break up the stone with diagonal veins and a few bright specks.
     private void fillStoneTile(int[] pixels, int tile, int colorA, int colorB) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -290,6 +299,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Add occasional light and dark grains to the pale sand.
     private void fillSandTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -309,6 +319,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Combine straight grooves and smaller staggered marks to suggest bark.
     private void fillLogSideTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -326,6 +337,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Use the larger distance along either axis to draw square growth rings inside a dark bark border.
     private void fillLogTopTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -345,6 +357,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Vary the green in small patches while keeping every leaf pixel opaque.
     private void fillLeavesTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -361,6 +374,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Stagger the seams on alternate rows to make the stones look interlocked.
     private void fillCobbleTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -380,6 +394,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Lighten the ripples but keep the water equally transparent across the tile.
     private void fillWaterTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -397,6 +412,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Make the border and diagonal reflections more opaque than the rest of the glass.
     private void fillGlassTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -415,6 +431,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Break up the dark bedrock with occasional lighter squares.
     private void fillBedrockTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -431,6 +448,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Add white highlights to the pale blue shadows so snow looks brighter than stone.
     private void fillSnowTile(int[] pixels, int tile) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -447,17 +465,17 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Blend two colors into a base texture and optionally add a grid of darker grooves.
     private void fillTile(int[] pixels, int tile, int colorA, int colorB, boolean stripe) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
 
         for (int y = 0; y < TILE_SIZE; y++) {
             for (int x = 0; x < TILE_SIZE; x++) {
-                // Favor coarse patches over strong per-pixel variation to keep textures readable at
-                // a distance.
+                // Use broad patches so the pattern stays visible from a distance.
                 float blend = blockyBlend(tile, x, y);
 
-                // The stripe option adds crossed grooves to distinguish polished tiles.
+                // Space the grooves five pixels apart in both directions.
                 if (stripe) {
                     boolean groove = x % 5 == 0 || y % 5 == 0;
                     blend = groove ? Math.min(1.0f, blend + 0.30f) : blend * 0.68f;
@@ -482,7 +500,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
-    // Combine coarse four-pixel and two-pixel patches with a weaker per-pixel accent.
+    // Mix 4-by-4 and 2-by-2 patches with a weaker variation at each pixel.
     private float blockyBlend(int tile, int x, int y) {
         int broad = hash(tile, x / 4, y / 4) & 0x1F;
         int mid = hash(tile + 17, x / 2, y / 2) & 0x1F;
@@ -491,7 +509,7 @@ public final class TextureAtlas implements AutoCloseable {
         return Math.min(0.86f, blend);
     }
 
-    // Use diagonal threads and low-contrast variation to distinguish wool from concrete.
+    // Add faint diagonal threads to make wool look woven.
     private void fillWoolTile(int[] pixels, int tile, int colorA, int colorB) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -577,6 +595,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Shade the corners of the pillar top to leave a lighter diamond in the center.
     private void fillPillarTopTile(int[] pixels, int tile, int colorA, int colorB) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -590,6 +609,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Separate bright patches with a darker grid on glowstone and sea lanterns.
     private void fillGlowTile(int[] pixels, int tile, int colorA, int colorB) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -603,8 +623,8 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
-    // Draw framed windows and a handle on the upper door tile; the lower tile supplies the solid
-    // panels.
+    // Draw two window panes and a knob on the upper half of the door.
+    // The blue panes are painted onto the wood and remain opaque.
     private void fillDoorUpperTile(int[] pixels, int tile, int wood, int dark) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -656,6 +676,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Paint four dark spots between the wooden braces while keeping the trapdoor opaque.
     private void fillTrapdoorTile(int[] pixels, int tile, int wood, int dark) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -671,8 +692,8 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
-    // Ladder and torch tiles include transparent pixels; world.frag discards them before depth is
-    // written.
+    // Leave gaps between the ladder rails and rungs transparent.
+    // The world shader discards these pixels so the player can see through the gaps.
     private void fillLadderTile(int[] pixels, int tile, int wood, int dark) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -688,9 +709,9 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
-    // At the base mip level, the world torch's side UVs cover columns 6-9 and rows 6-15.
-    // Only flame rows 6-8 appear on those sides; HUD icons use the full tile, including the wider
-    // flame.
+    // At full resolution, the sides of a placed torch use columns 6 through 9 and rows 6 through 15.
+    // Only flame rows 6 through 8 fall inside that crop.
+    // The HUD shows the whole tile, including the wider flame and the transparent space around it.
     private void fillTorchTile(int[] pixels, int tile, int flame, int handle) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -713,6 +734,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Paint a metal tool over the wood grid on the side of the crafting table.
     private void fillCraftingSideTile(int[] pixels, int tile, int wood, int dark) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -727,6 +749,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Use dark lines to divide the crafting surface into four panels.
     private void fillCraftingTopTile(int[] pixels, int tile, int wood, int dark) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -740,6 +763,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Draw a dark rectangular opening inside a stone frame to mark the front of the furnace.
     private void fillFurnaceFrontTile(int[] pixels, int tile, int stone, int dark) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -755,6 +779,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Paint a gold latch over the band that separates the lid from the chest.
     private void fillChestSideTile(int[] pixels, int tile, int wood, int dark) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -769,6 +794,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Match the chest's side trim with a dark border around the lid.
     private void fillChestTopTile(int[] pixels, int tile, int wood, int dark) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -782,6 +808,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Repeat the book colors in groups of three columns and shift the pattern on the second row.
     private void fillBookshelfTile(int[] pixels, int tile, int wood, int bookColor) {
         int tileX = (tile % TILES_PER_ROW) * TILE_SIZE;
         int tileY = (tile / TILES_PER_ROW) * TILE_SIZE;
@@ -814,6 +841,7 @@ public final class TextureAtlas implements AutoCloseable {
         }
     }
 
+    // Blend the red, green and blue channels separately so each color changes independently.
     private int mix(int a, int b, float t) {
         int ar = (a >>> 16) & 0xFF;
         int ag = (a >>> 8) & 0xFF;
@@ -830,7 +858,8 @@ public final class TextureAtlas implements AutoCloseable {
         return (r << 16) | (g << 8) | bCh;
     }
 
-    // Deterministic visual variation only; this hash is not suitable for security use.
+    // Use the tile and pixel coordinates to produce the same visual pattern on every run.
+    // This hash is for drawing textures and has no cryptographic guarantees.
     private int hash(int tile, int x, int y) {
         int h = tile * 0x9E3779B9;
         h ^= x * 0x85EBCA77;

@@ -8,9 +8,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check how the game reports save failures during play and shutdown.
 final class GameSaveTest {
     @TempDir Path directory;
 
+    // Use a nonempty directory at the save path so the temporary file cannot replace it.
+    // The warning should appear with debug text off and disappear after a successful retry.
     @Test
     void actualWriteFailureIsVisibleWithoutF3AndRetryClearsIt() throws Exception {
         Path file = directory.resolve("world.dat");
@@ -31,9 +34,12 @@ final class GameSaveTest {
         }
     }
 
+    // A failed final save should attach its error to an existing crash or throw it on its own.
     @Test
     void finalSaveFailureIsSuppressedUnderPrimaryCrash() throws Exception {
         Game game = new Game(new World(directory.resolve("unopened.dat"), 123));
+        // Set Game.worldInitialized so the game attempts a final save.
+        // Leave the World session unopened so World.save() rejects the write.
         var field = Game.class.getDeclaredField("worldInitialized");
         field.setAccessible(true);
         field.setBoolean(game, true);
@@ -47,6 +53,7 @@ final class GameSaveTest {
         assertEquals("Final world save failed", onlySave.getCause().getMessage());
     }
 
+    // Call the private save and display methods without starting the game window.
     private static Object invoke(Game game, String name, Class<?>[] types, Object... arguments) throws Exception {
         var method = Game.class.getDeclaredMethod(name, types);
         method.setAccessible(true);

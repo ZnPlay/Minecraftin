@@ -4,7 +4,9 @@ import org.junit.jupiter.api.Test;
 import java.util.NoSuchElementException;
 import static org.junit.jupiter.api.Assertions.*;
 
+// This test checks that the circular queue returns older values first and remains reusable.
 final class LongQueueTest {
+    // Free slots at the front, then add enough values to wrap around and force the queue to grow.
     @Test
     void wrappingAndGrowingPreserveOrder() {
         LongQueue queue = new LongQueue(16);

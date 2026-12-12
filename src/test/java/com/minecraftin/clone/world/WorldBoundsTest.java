@@ -15,11 +15,14 @@ import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check how world limits affect block access, player positions, light, water and saves.
 @Timeout(20)
 final class WorldBoundsTest {
     @TempDir
     Path temporary;
 
+    // Even at the far edge, neighboring float values must be closer than the collision tolerance.
+    // A valid player position must also leave room for the player's whole body.
     @Test
     void sharedLimitsPreserveFloatPrecisionAndPlayerClearance() {
         assertTrue(Math.ulp(WorldBounds.MAX_POSITION) < 0.001f);
@@ -31,6 +34,7 @@ final class WorldBoundsTest {
         assertFalse(WorldBounds.containsPlayerPosition(0, WorldBounds.MAX_Y, 0));
     }
 
+    // Try coordinates just outside the map and at integer extremes without loading any chunks.
     @Test
     void invalidSpatialInputsReturnWithoutGeneratingTerrain() {
         try (World world = new World(temporary.resolve("world.dat"), 123)) {
@@ -52,6 +56,7 @@ final class WorldBoundsTest {
         }
     }
 
+    // Check every axis with huge values, infinities and NaN so invalid input cannot stall the game.
     @Test
     void extremeRaysAndRespawnPositionsAreRejectedWithinTimeout() {
         try (World world = new World(temporary.resolve("world.dat"), 123)) {
@@ -67,13 +72,15 @@ final class WorldBoundsTest {
                     }
                 }
                 assertNull(world.raycast(new Vector3f(0, 200, 0), new Vector3f(1, 0, 0), Float.MAX_VALUE));
-                // The longest supported ray above terrain traverses only bounded cells and stops at the border.
+                // Even the longest allowed ray above the terrain must finish without loading chunks.
                 assertNull(world.raycast(new Vector3f(0, 200, 0), new Vector3f(1, 1, 1), WorldBounds.MAX_RAY_DISTANCE));
             });
             assertEquals(0, world.chunkCount());
         }
     }
 
+    // Load a radius of one chunk at two opposite corners of the world.
+    // Each tested corner should contribute the center chunk and two neighbors.
     @Test
     void chunkLoadingClipsItsNeighborhoodAtBothWorldCorners() {
         try (World world = new World(temporary.resolve("world.dat"), 123)) {
@@ -85,6 +92,9 @@ final class WorldBoundsTest {
         }
     }
 
+    // Check that an edge torch shines inward and that the negated edge coordinate reads zero.
+    // Negating -8192 gives 8192, which lies outside the world.
+    // After reloading, removing that torch should clear its light.
     @ParameterizedTest
     @ValueSource(ints = {-8192, 8191})
     void boundaryLightPropagatesRemovesAndSurvivesReloadWithoutCoordinateAliasing(int edge) {
@@ -113,6 +123,8 @@ final class WorldBoundsTest {
         }
     }
 
+    // Save pending water updates at the edge and check that the first update after loading flows inward.
+    // No new chunk should appear outside the map.
     @ParameterizedTest
     @ValueSource(ints = {-8192, 8191})
     void boundaryWaterQueueRoundTripsAndFlowsOnlyInsideTheWorld(int edge) {
@@ -143,6 +155,8 @@ final class WorldBoundsTest {
         }
     }
 
+    // Place a torch one step from the next chunk near each world edge.
+    // Check the light across the border before saving, after loading and after removing the torch.
     @ParameterizedTest
     @ValueSource(ints = {-8177, 8175})
     void lightCrossesChunkBoundaryOnBothAxesNearWorldEdges(int edge) {
@@ -175,6 +189,8 @@ final class WorldBoundsTest {
         }
     }
 
+    // Aim outward at glass in the last valid cell, then remove it and aim out of the world.
+    // Both edges should be reachable without loading a chunk beyond them.
     @Test
     void raysTargetBothBoundaryCellsAndDoNotLeaveWorld() {
         try (World world = new World(temporary.resolve("world.dat"), 123)) {
@@ -192,6 +208,8 @@ final class WorldBoundsTest {
         }
     }
 
+    // Write one invalid coordinate into a save and check that loading fails before any chunk is kept.
+    // A later save attempt must leave every byte of the original file untouched.
     @ParameterizedTest
     @ValueSource(ints = {0, 1, 2, 3, 4, 5})
     void invalidSavedRespawnChunkAndWaterCoordinatesPreserveOriginalFile(int kind) throws Exception {
@@ -200,6 +218,7 @@ final class WorldBoundsTest {
             out.writeInt(0x4D434C4E);
             out.writeInt(4);
             out.writeLong(123);
+            // Cases 0 and 1 test the respawn point, 2 and 3 test chunks, and 4 and 5 test water updates.
             out.writeBoolean(kind < 2);
             if (kind < 2) {
                 out.writeFloat(kind == 0 ? Float.MAX_VALUE : WorldBounds.MIN_BLOCK);

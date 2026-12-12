@@ -1,6 +1,7 @@
 package com.minecraftin.clone.render;
 
-// Keep these indices synchronized with TextureAtlas.fillAtlas() when adding or moving textures.
+// These numbers select tiles in the texture atlas shared by blocks and the HUD.
+// Keep the numbers in sync with TextureAtlas.fillAtlas() when moving or adding textures.
 public final class AtlasTiles {
 
     public static final int GRASS_SIDE = 0;
@@ -105,7 +106,7 @@ public final class AtlasTiles {
     public static final int BOOKSHELF = 73;
     public static final int OAK_DOOR_LOWER = 74;
 
-    // Reserve the last tile for white so solid HUD geometry can share the atlas shader.
+    // Reserve the last tile for white so the HUD can draw solid colors with the same shader as icons.
     public static final int WHITE = 255;
 
     private AtlasTiles() {

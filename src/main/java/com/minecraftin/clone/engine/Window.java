@@ -21,14 +21,16 @@ public final class Window implements AutoCloseable {
 
     private int height;
 
-    // Logical window dimensions share the cursor coordinate system.
+    // Use the window width for cursor input because one window unit can span multiple pixels.
     private int windowWidth;
 
-    // Logical height for input and HUD hit testing.
+    // Use the same units for window height and vertical cursor position.
     private int windowHeight;
 
     private boolean glfwInitialized;
 
+    // Fit the initial window to the primary monitor and activate its OpenGL context.
+    // Track changes to both the window size and the number of pixels available for drawing.
     public void create() {
         GLFWErrorCallback.createPrint(System.err).set();
 
@@ -81,7 +83,7 @@ public final class Window implements AutoCloseable {
 
         glfwMakeContextCurrent(handle);
 
-        // Disable vertical sync; the FPS counter therefore measures uncapped rendering.
+        // Request buffer swaps without waiting for the monitor's next refresh.
         glfwSwapInterval(0);
 
         GL.createCapabilities();
@@ -104,18 +106,22 @@ public final class Window implements AutoCloseable {
         return handle;
     }
 
+    // Return the drawing width in pixels, which can exceed windowWidth() on a high-DPI display.
     public int width() {
         return width;
     }
 
+    // Return the drawing height in pixels for the OpenGL viewport.
     public int height() {
         return height;
     }
 
+    // Use this width in window coordinates with the horizontal cursor position for click detection.
     public int windowWidth() {
         return windowWidth;
     }
 
+    // Use this height in window coordinates with the vertical cursor position for click detection.
     public int windowHeight() {
         return windowHeight;
     }
@@ -137,6 +143,8 @@ public final class Window implements AutoCloseable {
         glfwSwapBuffers(handle);
     }
 
+    // Free the window callbacks and destroy the window if setup reached that stage.
+    // Shut down GLFW if it started, then release the error callback.
     @Override
     public void close() {
         if (handle != NULL) {
@@ -157,8 +165,7 @@ public final class Window implements AutoCloseable {
         }
     }
 
-    // Use framebuffer pixels for rendering; these can differ from logical window size on high-DPI
-    // displays.
+    // Read the drawing area in pixels, which may differ from the window size on high-DPI displays.
     private void refreshFramebufferSize() {
         if (handle == NULL) {
             return;

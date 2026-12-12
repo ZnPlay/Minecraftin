@@ -1,5 +1,5 @@
 package com.minecraftin.clone.world;
 
-// Chunk coordinates used as value-based map keys.
+// Chunks with the same X and Z coordinates share a map key.
 public record ChunkPos(int x, int z) {
 }

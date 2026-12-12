@@ -9,6 +9,7 @@ repositories {
     mavenCentral()
 }
 
+// Map the JVM's platform names to the keys used in the native library table.
 def osName = System.getProperty('os.name').toLowerCase(Locale.ROOT)
 def arch = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
 def nativePlatform = osName.startsWith('windows') ? 'windows' :
@@ -41,6 +42,7 @@ if (nativePlatform == 'macos') {
     defaultJvmArgs += '-XstartOnFirstThread'
 }
 
+// Use the version lists from LWJGL and JUnit to keep each library's modules compatible.
 dependencies {
     implementation platform("org.lwjgl:lwjgl-bom:${lwjglVersion}")
     implementation 'org.lwjgl:lwjgl'
@@ -61,6 +63,7 @@ application {
     applicationDefaultJvmArgs = defaultJvmArgs
 }
 
+// Compile against the Java 17 API even when Gradle runs on a newer JDK.
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release.set(17)
@@ -93,7 +96,7 @@ distributions {
     }
 }
 
-// Inspect the generated install tree and both archive formats, including contents.
+// Check that the installation folder and both archives contain the original license text.
 tasks.register('verifyDistributionNotices') {
     group = 'verification'
     description = 'Verify that every application distribution includes complete license notices.'
@@ -127,7 +130,7 @@ tasks.register('verifyDistributionNotices') {
     }
 }
 
-// Measure retained data and save latency along an isolated, bounded 8,064-block route.
+// Measure memory use and save time along an 8,064-block route in a temporary world.
 tasks.register('resourceBudgetProbe', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath

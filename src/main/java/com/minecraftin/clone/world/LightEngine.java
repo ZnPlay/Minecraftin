@@ -4,9 +4,8 @@ import com.minecraftin.clone.config.GameConfig;
 import com.minecraftin.clone.util.LongQueue;
 import java.util.Collection;
 
-// Maintain sky and block light as separate levels from 0 to 15.
-// Spread additions breadth-first; remove dependent light before spreading surviving sources back
-// into the cleared area.
+// The engine tracks sky light and light from blocks separately, each on a scale of 0 to 15.
+// When a source disappears, clear the light it supplied before letting other sources fill the gap.
 public final class LightEngine {
 
     public static final int MAX_LIGHT = 15;
@@ -14,7 +13,7 @@ public final class LightEngine {
     private static final int CHANNEL_SKY = 0;
     private static final int CHANNEL_BLOCK = 1;
 
-    // Use parallel direction arrays in the propagation loop to avoid nested array lookups.
+    // The same index in all three arrays gives the offset to one of the six neighboring cells.
     private static final int[] DIRECTION_X = { 0, 0, -1, 1, 0, 0 };
     private static final int[] DIRECTION_Y = { 1, -1, 0, 0, 0, 0 };
     private static final int[] DIRECTION_Z = { 0, 0, 0, 0, -1, 1 };
@@ -33,24 +32,23 @@ public final class LightEngine {
         this.world = world;
     }
 
-    // Initialize direct sky light and block emission, then exchange light with already loaded
-    // neighbors.
+    // Calculate direct light in the new chunk, then exchange light with its loaded neighbors.
     public void onChunkLoaded(Chunk chunk) {
         WorldBounds.requireChunk(chunk.chunkX(), chunk.chunkZ());
         initializeDirectLight(chunk);
         spreadChunkLight(chunk, false);
     }
 
-    // On reload, avoid spreading into dark, uninitialized neighbors only to overwrite them
-    // on their turn. Drain the propagation queues per chunk to keep their size bounded.
+    // Initialize every chunk first so no later setup overwrites light from a neighbor.
+    // Process the queues one chunk at a time to limit memory use.
     void onWorldLoaded(Collection<Chunk> chunks) {
         for (Chunk chunk : chunks) initializeDirectLight(chunk);
         for (Chunk chunk : chunks) spreadChunkLight(chunk, true);
     }
 
+    // Scan each column from the top down to record sky light and each block's own light.
     private static void initializeDirectLight(Chunk chunk) {
-        // Seed direct light from the top; opaque full cubes stop it, while water and leaves reduce
-        // it.
+        // Opaque full cubes stop sky light, while water and leaves dim it.
         for (int z = 0; z < GameConfig.CHUNK_SIZE; z++) {
             for (int x = 0; x < GameConfig.CHUNK_SIZE; x++) {
                 int level = MAX_LIGHT;
@@ -66,12 +64,13 @@ public final class LightEngine {
         }
     }
 
+    // Queue cells that could brighten their neighbors, then spread sky light and block light separately.
     private void spreadChunkLight(Chunk chunk, boolean reloadingWorld) {
         int minX = chunk.worldMinX();
         int minZ = chunk.worldMinZ();
-        // Direct sky already accounts for every downward step and cannot brighten the cell
-        // above. A horizontal step loses at least one level. Only seed possible improvements;
-        // spread() queues each cell again if a later update actually brightens it.
+        // The column scan already accounts for direct sky light moving down.
+        // A sideways step loses at least one level, so only a larger difference can brighten a neighbor.
+        // If a cell brightens later, spread() queues it again.
         int last = GameConfig.CHUNK_SIZE - 1;
         for (int y = 0; y < GameConfig.CHUNK_HEIGHT; y++) {
             for (int z = 0; z <= last; z++) {
@@ -84,8 +83,8 @@ public final class LightEngine {
                         spreadQueue.add(pack(minX + x, y, minZ + z));
                     }
 
-                    // A prior chunk may already have spread through this one during reload.
-                    // Only local emitters still need to start their own propagation.
+                    // Light from another chunk may already have reached this cell during loading.
+                    // Only blocks that produce their own light need to start spreading it here.
                     if (chunk.blockLight(x, y, z) > 1 && chunk.get(x, y, z).lightEmission() > 1) {
                         blockSeedQueue.add(pack(minX + x, y, minZ + z));
                     }
@@ -93,8 +92,8 @@ public final class LightEngine {
             }
         }
 
-        // On a full reload each shared border only needs one comparison, and every emitter
-        // is visited in its own chunk. A single new chunk needs light from all four neighbors.
+        // During a reload, check each shared border once and process each source in its own chunk.
+        // A single new chunk needs light from all four neighbors.
         if (!reloadingWorld) {
             seedBorder(chunk, -1, 0, true);
             seedBorder(chunk, 0, -1, true);
@@ -108,7 +107,8 @@ public final class LightEngine {
         spread(CHANNEL_BLOCK);
     }
 
-    // World calls this after replacing the block so propagation sees the new material.
+    // World replaces the block first so the engine can recalculate light using the new material.
+    // Rebuild block light if the cell emits or absorbs a different amount of light.
     public void onBlockChanged(int x, int y, int z, BlockType oldBlock, BlockType newBlock) {
         if (!WorldBounds.containsCell(x, y, z)) {
             throw new IllegalArgumentException("Light update outside supported world bounds");
@@ -125,8 +125,7 @@ public final class LightEngine {
             spread(CHANNEL_BLOCK);
         }
 
-        // Changes such as water strength or door direction need no sky-light rebuild when opacity
-        // is unchanged.
+        // A change in water strength or door direction leaves sky light unchanged.
         if (opacityChanged) {
             removeLight(CHANNEL_SKY, x, y, z);
             if (y == GameConfig.CHUNK_HEIGHT - 1) {
@@ -138,7 +137,8 @@ public final class LightEngine {
         }
     }
 
-    // Treat missing chunks as full sky light for rendering, without generating them.
+    // Return zero sky light below Y = 0 and full sky light above the top layer.
+    // Within the build height, use full sky light for a missing chunk without loading it.
     public int skyLightAt(int x, int y, int z) {
         if (y >= GameConfig.CHUNK_HEIGHT) {
             return MAX_LIGHT;
@@ -169,7 +169,7 @@ public final class LightEngine {
         return chunk.blockLight(World.localCoord(x, chunkX), y, World.localCoord(z, chunkZ));
     }
 
-    // Compare the two sides of each loaded border directly, without per-cell world lookups.
+    // Queue a cell on the brighter side of a border when the gap exceeds one light level.
     private void seedBorder(Chunk chunk, int dx, int dz, boolean includeNeighborBlockLight) {
         Chunk neighbor = world.getChunkIfLoaded(chunk.chunkX() + dx, chunk.chunkZ() + dz);
         if (neighbor == null) return;
@@ -195,6 +195,7 @@ public final class LightEngine {
         }
     }
 
+    // Recheck all six neighbors inside the world so they can shine into a changed cell.
     private void enqueueNeighbors(int x, int y, int z) {
         for (int i = 0; i < DIRECTION_COUNT; i++) {
             int nx = x + DIRECTION_X[i];
@@ -204,7 +205,8 @@ public final class LightEngine {
         }
     }
 
-    // Read levels when dequeuing so repeated coordinates use the latest propagated value.
+    // Spread light through loaded cells until no neighboring cell can get brighter.
+    // Read each queued cell's latest level in case another source has already brightened it.
     private void spread(int channel) {
         while (!spreadQueue.isEmpty()) {
             long packed = spreadQueue.poll();
@@ -212,8 +214,7 @@ public final class LightEngine {
             int y = unpackY(packed);
             int z = unpackZ(packed);
 
-            // Levels 0 and 1 cannot brighten a neighbor because every applicable outgoing step
-            // loses at least one level.
+            // Light at level 1 or lower fades to zero before reaching the next cell.
             int level = getLight(channel, x, y, z);
             if (level <= 1) {
                 continue;
@@ -258,8 +259,8 @@ public final class LightEngine {
         }
     }
 
-    // Use the same attenuation for initial columns and later updates.
-    // Only full-strength sky light moving downward can avoid the minimum one-level loss.
+    // Use the same light loss for initial columns and later updates.
+    // Only full sky light moving straight down can cross a clear cell without fading.
     private static int propagatedLevel(int channel, int level, int opacity, boolean downward) {
         if (channel == CHANNEL_SKY && downward && level == MAX_LIGHT) {
             return level - opacity;
@@ -267,8 +268,8 @@ public final class LightEngine {
         return level - Math.max(1, opacity);
     }
 
-    // Clear light that may depend on the removed cell, then spread surviving boundary sources back
-    // through the cleared region.
+    // Clear cells that may have received light from the changed block.
+    // Queue the remaining sources so the caller can light the cleared area again.
     private void removeLight(int channel, int x, int y, int z) {
         int old = getLight(channel, x, y, z);
         setLight(channel, x, y, z, 0);
@@ -297,9 +298,8 @@ public final class LightEngine {
                     continue;
                 }
 
-                // Full-strength sky light travels downward without fading through cells with zero
-                // light opacity.
-                // Its removal must also clear equal-level sky light directly below.
+                // Full sky light can pass straight down without losing brightness.
+                // Clear the cell below even if its sky light is just as bright.
                 boolean dependsOnRemoved = neighborLevel < level
                         || (channel == CHANNEL_SKY && i == DIRECTION_DOWN
                                 && level == MAX_LIGHT && neighborLevel == MAX_LIGHT);
@@ -311,13 +311,12 @@ public final class LightEngine {
                     setLight(channel, nx, ny, nz, 0);
                     removalQueue.add(packWithLevel(nx, ny, nz, neighborLevel));
                 } else {
-                    // Queue surviving boundary light for re-propagation after removal.
+                    // Use this surviving light to refill the cleared area later.
                     spreadQueue.add(pack(nx, ny, nz));
                 }
             }
         }
-        // Restore weaker emitters cleared by the removal pass before propagating their own light
-        // again.
+        // Restore weaker light sources that were cleared along with the stronger light.
         while (!retainedSources.isEmpty()) {
             long source = retainedSources.poll();
             int sx = unpackX(source);
@@ -332,8 +331,7 @@ public final class LightEngine {
         return channel == CHANNEL_SKY ? skyLightAtInternal(x, y, z) : blockLightAt(x, y, z);
     }
 
-    // Internal propagation treats unloaded space as dark so missing chunks cannot become sky-light
-    // sources.
+    // Treat unloaded space as dark during simulation so it cannot shine into loaded chunks.
     private int skyLightAtInternal(int x, int y, int z) {
         if (y < 0 || y >= GameConfig.CHUNK_HEIGHT) {
             return 0;
@@ -347,6 +345,7 @@ public final class LightEngine {
         return chunk.skyLight(World.localCoord(x, chunkX), y, World.localCoord(z, chunkZ));
     }
 
+    // Translate world coordinates to a loaded chunk and ignore cells outside loaded terrain.
     private void setLight(int channel, int x, int y, int z, int value) {
         if (y < 0 || y >= GameConfig.CHUNK_HEIGHT) {
             return;
@@ -360,8 +359,7 @@ public final class LightEngine {
         writeLight(channel, chunk, World.localCoord(x, chunkX), y, World.localCoord(z, chunkZ), value);
     }
 
-    // Invalidate affected meshes when light changes, including neighbor meshes that sample the
-    // boundary.
+    // Mark the affected mesh and any neighboring meshes that sample this cell for rebuilding.
     private void writeLight(int channel, Chunk chunk, int localX, int y, int localZ, int value) {
         boolean changed = channel == CHANNEL_SKY
                 ? chunk.setSkyLight(localX, y, localZ, value)
@@ -375,13 +373,13 @@ public final class LightEngine {
         world.markNeighborMeshesDirty(chunk, localX, localZ);
     }
 
-    // Pack signed 24-bit X/Z, unsigned eight-bit Y, and a four-bit light level.
-    // X/Z must fit this range; CHUNK_HEIGHT must stay below 256 so out-of-range Y neighbors remain
-    // invalid.
+    // Store only the coordinates when the queue needs the latest light level at processing time.
     private static long pack(int x, int y, int z) {
         return packWithLevel(x, y, z, 0);
     }
 
+    // Removal needs the old light level even after the cell has gone dark.
+    // Pack X and Z into 24 signed bits each, Y into 8 unsigned bits, and the level into 4 bits.
     private static long packWithLevel(int x, int y, int z, int level) {
         if (!WorldBounds.containsCell(x, y, z) || level < 0 || level > MAX_LIGHT) {
             throw new IllegalArgumentException("Light queue entry outside supported world bounds");
@@ -392,10 +390,12 @@ public final class LightEngine {
                 | (level & 0xF);
     }
 
+    // Shift the X sign bit to the left edge before shifting back to preserve negative coordinates.
     private static int unpackX(long packed) {
         return (int) (packed << 4 >> 40);
     }
 
+    // Use the same signed shift for Z after skipping the X bits.
     private static int unpackZ(long packed) {
         return (int) (packed << 28 >> 40);
     }

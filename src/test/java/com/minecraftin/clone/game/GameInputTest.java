@@ -12,7 +12,10 @@ import java.util.Locale;
 import static org.lwjgl.glfw.GLFW.*;
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests exercise game input and debug text without starting the render loop.
 final class GameInputTest {
+    // Remove each placed block so a second placement is visible.
+    // A quick click acts once, while a held button must wait before placing another block.
     @Test
     void sameFrameRightPressReleasePlacesOnceAndHeldPressHonorsCooldown() throws Exception {
         Game game = fixture();
@@ -36,6 +39,7 @@ final class GameInputTest {
         assertEquals(BlockType.GRASS, world.getBlock(8, 121, 8));
     }
 
+    // A quick click on unbreakable bedrock should still start the delay before the next break attempt.
     @Test
     void sameFrameLeftPressReleaseReachesBreakGate() throws Exception {
         Game game = fixture();
@@ -45,6 +49,8 @@ final class GameInputTest {
         assertEquals(0.25f, field(game, "breakCooldown", Float.class));
     }
 
+    // Start with block interaction already suppressed and check that the first click places nothing.
+    // Release the button either in the same frame or later, then verify that a fresh click works.
     @Test
     void captureOrPanelClosingClickIsDiscardedEvenAfterSameFrameRelease() throws Exception {
         for (boolean released : new boolean[] {true, false}) {
@@ -65,6 +71,7 @@ final class GameInputTest {
         }
     }
 
+    // Losing focus must clear the last Space tap so it cannot count toward a double tap.
     @Test
     void focusLossClearsGameplayGesture() throws Exception {
         Game game = fixture();
@@ -77,6 +84,7 @@ final class GameInputTest {
         assertEquals(Float.POSITIVE_INFINITY, field(player, "timeSinceLastSpaceTap", Float.class));
     }
 
+    // The debug font expects printable ASCII even when the system uses different digits.
     @Test
     void debugNumbersStayAsciiInEveryFormatLocale() throws Exception {
         Locale original = Locale.getDefault(Locale.Category.FORMAT);
@@ -96,6 +104,7 @@ final class GameInputTest {
         }
     }
 
+    // Check that canPlaceAt() returns false one block beyond each horizontal edge.
     @Test
     void placingPastWorldEdgeIsRejectedWithoutEndingGame() throws Exception {
         Game game = fixture();
@@ -108,6 +117,7 @@ final class GameInputTest {
         }
     }
 
+    // Aim at the top of a stone block with room above it and keep the player out of the way.
     private static Game fixture() throws Exception {
         Game game = new Game();
         field(game, "player", Player.class).setPosition(12, 124, 12);
@@ -118,6 +128,7 @@ final class GameInputTest {
         return game;
     }
 
+    // Send either a held press or a full click within one frame.
     private static void click(InputState input, int button, boolean release) throws Exception {
         callback(input).invoke(0, button, GLFW_PRESS, 0);
         if (release) callback(input).invoke(0, button, GLFW_RELEASE, 0);
@@ -127,24 +138,28 @@ final class GameInputTest {
         return field(input, "mouseCallback", GLFWMouseButtonCallbackI.class);
     }
 
+    // Run one block interaction update with a known time step in seconds.
     private static void interact(Game game, float delta) throws Exception {
         var method = Game.class.getDeclaredMethod("updateBlockInteraction", float.class);
         method.setAccessible(true);
         method.invoke(game, delta);
     }
 
+    // Run a private game step directly so the test can control the order of events.
     private static Object invoke(Game game, String name) throws Exception {
         var method = Game.class.getDeclaredMethod(name);
         method.setAccessible(true);
         return method.invoke(game);
     }
 
+    // Read private fields so the test can observe game state without adding public accessors.
     private static <T> T field(Object object, String name, Class<T> type) throws Exception {
         var field = object.getClass().getDeclaredField(name);
         field.setAccessible(true);
         return type.cast(field.get(object));
     }
 
+    // Set up a specific game or player state without simulating every preceding frame.
     private static void set(Object object, String name, Object value) throws Exception {
         var field = object.getClass().getDeclaredField(name);
         field.setAccessible(true);

@@ -26,66 +26,62 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-// Own mutable world state on the game thread, coordinating generation, lighting, water, targeting,
-// and persistence.
+// World manages the live chunks, lighting, water, block selection, and saves on the game thread.
 public final class World implements AutoCloseable {
 
-    // The binary save magic is the ASCII sequence MCLN.
+    // Each save starts with the ASCII letters MCLN so the loader can recognize the file.
     private static final int SAVE_MAGIC = 0x4D434C4E;
 
-    // Write version 4 and accept versions 1-4; save() documents the added fields.
+    // The game writes version 4 and can read versions 1 through 4.
     private static final int SAVE_VERSION = 4;
 
     // Start new worlds shortly after sunrise.
     private static final float DEFAULT_TIME_OF_DAY = 0.03f;
 
-    // Place the player's feet 1.05 blocks above the floor cell's base: one block of height plus a
-    // small clearance.
+    // Place the player's feet 0.05 blocks above the top of a full floor block.
     private static final float SPAWN_Y_OFFSET = 1.05f;
 
-    // Advance scheduled water every 0.25 simulation seconds.
+    // Run one scheduled water update every quarter second of simulation time.
     private static final float WATER_TICK_SECONDS = 0.25f;
 
-    // Limit work per water tick; leave excess scheduled cells queued for later ticks.
+    // Limit how many cells one water tick handles and leave the rest for later ticks.
     private static final int WATER_MAX_CELLS_PER_TICK = 4096;
 
-    // Limit the coarse forest search radius in world blocks.
+    // Limit how far the search for a large forest can go from the origin.
     private static final int FOREST_SPAWN_SEARCH_MAX_RADIUS = 1536;
 
-    // Spacing between coarse forest search samples, in world blocks.
+    // Sample the landscape every 64 blocks during the first search.
     private static final int FOREST_SPAWN_SEARCH_STEP = 64;
 
     // Limit the local safe-spawn search around the selected forest center.
     private static final int FOREST_LOCAL_SPAWN_RADIUS = 56;
 
-    // Spacing between local safe-spawn candidates, in world blocks.
+    // Check possible spawn points every eight blocks near the forest center.
     private static final int FOREST_LOCAL_SPAWN_STEP = 8;
 
-    // Access mutable chunks only on the game thread; background meshing reads ChunkSnapshot
-    // instead.
+    // Only the game thread may access live chunks, so background mesh workers read snapshots.
     private final Map<ChunkPos, Chunk> chunks = new HashMap<>();
 
     private final LightEngine lightEngine = new LightEngine(this);
 
-    // One day is [0, 1): sunrise at 0, noon at 0.25, and sunset at 0.5.
+    // Time wraps at 1, with sunrise at 0, noon at 0.25, and sunset at 0.5.
     private float timeOfDay = DEFAULT_TIME_OF_DAY;
 
-    // Deduplicate scheduled water cells while preserving insertion order for repeatable tick
-    // processing.
+    // Keep each water cell in the queue once and process cells in the order they were added.
     private final LinkedHashSet<Long> scheduledWaterCells = new LinkedHashSet<>();
 
     // Reuse a bounded batch array so each water tick does not allocate a new one.
     private final long[] waterTickBatch = new long[WATER_MAX_CELLS_PER_TICK];
 
-    // Do not open a second channel for a same-JVM session: closing such a channel can release
-    // this process's native locks on some platforms, even after tryLock rejects overlap.
+    // Reject a duplicate session in this JVM before opening another channel to the lock file.
+    // On some systems, closing a second channel can release the first session's lock.
     private static final Set<Path> OPEN_LOCK_PATHS = ConcurrentHashMap.newKeySet();
 
     private Path worldFile;
     private boolean registeredSessionPath;
     private Path sessionLockPath;
 
-    // Lock a stable sidecar for the whole loaded session, not the atomically replaced save inode.
+    // Hold a separate lock file open for the session because each save replaces the world file.
     private FileChannel sessionLockChannel;
     private FileLock sessionLock;
     private boolean initialized;
@@ -103,14 +99,15 @@ public final class World implements AutoCloseable {
 
     private float waterTickTimer;
 
+    // Use the default seed until initialize() loads the seed from an existing save.
     public World(Path worldFile, long defaultSeed) {
         this.worldFile = worldFile;
         this.seed = defaultSeed;
         this.terrainGenerator = new TerrainGenerator(seed, 62);
     }
 
-    // Create a new world only when the save is missing; propagate other load failures to avoid
-    // overwriting existing data.
+    // Lock the world before loading it so only one session can use the save at a time.
+    // Start a new world only when the save is missing and report any other loading error.
     public void initialize() {
         if (initialized || closed) {
             throw new IllegalStateException("World session is already initialized or closed");
@@ -118,8 +115,8 @@ public final class World implements AutoCloseable {
         try {
             Path target = worldFile.toAbsolutePath().normalize();
             Files.createDirectories(target.getParent());
-            // Resolve existing file symlinks as well as aliases of the parent directory. Reject
-            // dangling save symlinks instead of replacing the link with a new, unrelated world.
+            // Resolve links to the save or its parent so different paths use the same lock.
+            // Reject a broken save link to avoid replacing it with an unrelated world.
             worldFile = Files.exists(target) || Files.isSymbolicLink(target)
                     ? target.toRealPath()
                     : target.getParent().toRealPath().resolve(target.getFileName());
@@ -127,10 +124,10 @@ public final class World implements AutoCloseable {
             try {
                 Files.createFile(lockFile);
             } catch (FileAlreadyExistsException e) {
-                // The stable sidecar remains after a session exits; existence is not ownership.
+                // An existing lock file may belong to a session that has already ended.
             }
-            // Canonicalize the existing sidecar too, including case aliases on case-insensitive
-            // filesystems when the world itself has not been saved yet.
+            // Use the lock file's real path to match aliases even before the first save.
+            // This also covers case differences on file systems that ignore them.
             sessionLockPath = lockFile.toRealPath();
             if (!OPEN_LOCK_PATHS.add(sessionLockPath)) {
                 throw new IllegalStateException("World is already open in another session: " + worldFile);
@@ -163,6 +160,7 @@ public final class World implements AutoCloseable {
         }
     }
 
+    // Release any resources acquired so far and keep the original error if cleanup also fails.
     private void closeAfterFailedInitialization(Throwable failure) {
         try {
             close();
@@ -171,8 +169,8 @@ public final class World implements AutoCloseable {
         }
     }
 
-    // Closing releases ownership only; callers must finish their final save before closing.
-    // Keep the sidecar on disk: deleting it could let another process lock a different inode.
+    // Save any pending changes before closing because close() only releases the session.
+    // Leave the lock file in place so other processes keep locking the same file.
     @Override
     public void close() {
         closed = true;
@@ -213,6 +211,7 @@ public final class World implements AutoCloseable {
         return terrainGenerator.seaLevel();
     }
 
+    // Advance the day using elapsed time and let water run on its own fixed schedule.
     public void update(float deltaSeconds) {
         if (deltaSeconds > 0.0f) {
             timeOfDay = (timeOfDay + deltaSeconds / GameConfig.DAY_LENGTH_SECONDS) % 1.0f;
@@ -220,6 +219,7 @@ public final class World implements AutoCloseable {
         updateWaterSimulation(deltaSeconds);
     }
 
+    // Return the fraction of a day since sunrise, wrapping back to zero at the next sunrise.
     public float timeOfDay() {
         return timeOfDay;
     }
@@ -236,6 +236,7 @@ public final class World implements AutoCloseable {
         return chunks.size();
     }
 
+    // Look for unsaved block changes, including those made by flowing water.
     public boolean hasModifiedChunks() {
         for (Chunk chunk : chunks.values()) {
             if (chunk.isModified()) {
@@ -245,12 +246,13 @@ public final class World implements AutoCloseable {
         return false;
     }
 
-    // Only block edits and respawn changes trigger autosave.
-    // Time and water timer changes alone wait for another save trigger or shutdown.
+    // Only block edits and changes to the respawn position request an autosave.
+    // The next save also records the time of day and the water timer.
     public boolean hasPendingSave() {
         return respawnPositionDirty || hasModifiedChunks();
     }
 
+    // Check the player's bounds and request a save only if the respawn point changes.
     public void setRespawnPosition(float x, float y, float z) {
         WorldBounds.requirePlayerPosition(x, y, z);
         if (hasSavedRespawnPosition
@@ -265,6 +267,8 @@ public final class World implements AutoCloseable {
         respawnPositionDirty = true;
     }
 
+    // Copy the respawn point from memory, which can include changes that have yet to reach disk.
+    // Return false and leave the output unchanged if the world has no respawn point.
     public boolean tryGetSavedRespawnPosition(Vector3f out) {
         if (!hasSavedRespawnPosition) {
             return false;
@@ -273,6 +277,7 @@ public final class World implements AutoCloseable {
         return true;
     }
 
+    // Generate any missing chunks within the circular radius, stopping at the edges of the world.
     public void ensureChunksAround(int centerChunkX, int centerChunkZ, int radius) {
         WorldBounds.requireChunk(centerChunkX, centerChunkZ);
         if (radius < 0 || radius > WorldBounds.MAX_CHUNK - WorldBounds.MIN_CHUNK) {
@@ -292,12 +297,13 @@ public final class World implements AutoCloseable {
         }
     }
 
+    // Return null for unloaded or out-of-range chunks without generating terrain.
     public Chunk getChunkIfLoaded(int chunkX, int chunkZ) {
         if (!WorldBounds.containsChunk(chunkX, chunkZ)) return null;
         return chunks.get(new ChunkPos(chunkX, chunkZ));
     }
 
-    // Generate missing terrain and add it to the world; this lookup can change world state.
+    // Reuse a loaded chunk or generate one and connect its lighting and water to neighboring chunks.
     public Chunk getOrCreateChunk(int chunkX, int chunkZ) {
         WorldBounds.requireChunk(chunkX, chunkZ);
         ChunkPos key = new ChunkPos(chunkX, chunkZ);
@@ -313,8 +319,7 @@ public final class World implements AutoCloseable {
         // Initialize lighting and exchange light with already loaded neighbors.
         lightEngine.onChunkLoaded(chunk);
 
-        // Invalidate surrounding meshes because a newly loaded chunk changes face and corner
-        // samples.
+        // Nearby meshes need new face and corner samples now that this chunk exists.
         for (int dz = -1; dz <= 1; dz++) {
             for (int dx = -1; dx <= 1; dx++) {
                 markChunkMeshDirty(chunkX + dx, chunkZ + dz);
@@ -325,8 +330,8 @@ public final class World implements AutoCloseable {
         return chunk;
     }
 
-    // Below the world return BEDROCK, above it return AIR; valid-height reads generate missing
-    // chunks.
+    // Require valid X and Z coordinates and generate missing terrain for reads within the chunk height.
+    // Return bedrock below the world and air above it.
     public BlockType getBlock(int worldX, int y, int worldZ) {
         WorldBounds.requireBlock(worldX, worldZ);
         if (y < 0) {
@@ -345,8 +350,9 @@ public final class World implements AutoCloseable {
         return chunk.get(localX, y, localZ);
     }
 
-    // Read without generating chunks; missing chunks return AIR.
-    // Lighting and water must use loaded state so simulation queries cannot create terrain.
+    // Read without loading chunks and return air outside the horizontal world bounds.
+    // Within those bounds, return bedrock below Y = 0 even if the chunk is missing.
+    // Return air above the top layer or for any cell in a missing chunk within the build height.
     public BlockType peekBlock(int worldX, int y, int worldZ) {
         if (!WorldBounds.containsBlock(worldX, worldZ)) return BlockType.AIR;
         if (y < 0) {
@@ -368,13 +374,15 @@ public final class World implements AutoCloseable {
         return chunk.get(localX, y, localZ);
     }
 
-    // Block edits schedule nearby water so opened spaces fill and unsupported flows can recede.
+    // Return true only when the block type changes.
+    // A valid write can still generate and light a chunk before returning false for a matching block.
+    // Each change triggers checks for nearby light, water, and mesh updates.
     public boolean setBlock(int worldX, int y, int worldZ, BlockType type) {
         return setBlockInternal(worldX, y, worldZ, type, true);
     }
 
-    // Water simulation passes false to avoid generating terrain while writing across unloaded
-    // boundaries.
+    // Apply the block change and schedule any work it causes.
+    // Water passes false for createMissingChunk so it cannot generate terrain beyond loaded chunks.
     private boolean setBlockInternal(int worldX, int y, int worldZ, BlockType type, boolean createMissingChunk) {
         if (!WorldBounds.containsCell(worldX, y, worldZ)) {
             return false;
@@ -397,23 +405,20 @@ public final class World implements AutoCloseable {
 
         chunk.set(localX, y, localZ, type);
 
-        // Recompute affected light and invalidate any meshes whose light samples change.
+        // Update light levels and mark meshes that use the changed light for rebuilding.
         lightEngine.onBlockChanged(worldX, y, worldZ, existing, type);
 
         // Wake nearby water after every block change, including changes made by water itself.
         scheduleWaterNeighborhood(worldX, y, worldZ);
 
-        // Invalidate neighboring meshes when a boundary block changes.
+        // A boundary block can also hide or expose faces in neighboring chunks.
         markNeighborMeshesDirty(chunk, localX, localZ);
 
         return true;
     }
 
-    // Water sources have strength 8; flowing states use 7 down to 1.
-    // Scheduled ticks recompute support and spread downward first, then horizontally with
-    // decreasing strength.
-    // Process at most four overdue ticks per update; retain the remaining accumulated time for
-    // later calls.
+    // Run at most four water ticks per update and carry any extra time into the next update.
+    // Discard idle time if no water cells are waiting at the start of the update.
     private void updateWaterSimulation(float deltaSeconds) {
         if (scheduledWaterCells.isEmpty()) {
             waterTickTimer = 0.0f;
@@ -449,6 +454,7 @@ public final class World implements AutoCloseable {
         }
     }
 
+    // Recheck that the cell still contains water before updating its flow and spreading it.
     private void updateWaterCell(int x, int y, int z) {
         BlockType block = peekBlock(x, y, z);
         if (!block.isWaterBlock()) {
@@ -457,8 +463,8 @@ public final class World implements AutoCloseable {
 
         int strength = block.waterStrength();
 
-        // Recompute flowing water from neighboring supplies; it may strengthen, become a source, or
-        // recede.
+        // Sources stay at strength 8.
+        // A flow can grow stronger or weaker, become a source, or dry up.
         if (strength < 8) {
             int desired = computeWaterStrength(x, y, z);
             if (desired != strength) {
@@ -475,6 +481,8 @@ public final class World implements AutoCloseable {
         spreadWater(x, y, z, strength);
     }
 
+    // Check for water above first, then use the strongest horizontal supply.
+    // A nonpositive result means the cell dries up.
     private int computeWaterStrength(int x, int y, int z) {
         // Any water directly above supplies a falling flow of strength 7.
         if (y + 1 < GameConfig.CHUNK_HEIGHT && peekBlock(x, y + 1, z).isWaterBlock()) {
@@ -495,8 +503,7 @@ public final class World implements AutoCloseable {
         sourceNeighbors += south == BlockType.WATER ? 1 : 0;
         sourceNeighbors += north == BlockType.WATER ? 1 : 0;
 
-        // Two horizontal source neighbors create a source only when supported by a solid block or
-        // source water below.
+        // Two or more adjacent sources can create a new source over solid ground or another source.
         if (sourceNeighbors >= 2) {
             BlockType below = peekBlock(x, y - 1, z);
             if (below.isSolid() || below == BlockType.WATER) {
@@ -507,7 +514,7 @@ public final class World implements AutoCloseable {
         return Math.min(7, bestHorizontal - 1);
     }
 
-    // Try downward flow first; only sources or supported water can then spread sideways.
+    // Water falls first and loses one level of strength on each sideways step.
     private void spreadWater(int x, int y, int z, int strength) {
         BlockType below = y > 0 ? peekBlock(x, y - 1, z) : BlockType.BEDROCK;
 
@@ -516,8 +523,7 @@ public final class World implements AutoCloseable {
             return;
         }
 
-        // Allow horizontal spreading for sources, water above solids, or water above a source
-        // surface.
+        // Only sources or flows resting on a solid block or another source can spread sideways.
         boolean landed = strength == 8 || below.isSolid() || below == BlockType.WATER;
         if (!landed || strength <= 1) {
             return;
@@ -530,14 +536,14 @@ public final class World implements AutoCloseable {
         trySpreadWaterTo(x, y, z - 1, spreadStrength);
     }
 
+    // Try to extend a flow into a loaded neighbor without generating a new chunk.
     private void trySpreadWaterTo(int x, int y, int z, int strength) {
         if (canWaterFlowInto(peekBlock(x, y, z), strength)) {
             setBlockInternal(x, y, z, BlockType.flowingWaterOfStrength(strength), false);
         }
     }
 
-    // Flow replaces only air or weaker flowing water; it does not wash away torches, doors, or
-    // other blocks.
+    // Water can replace only air or a weaker flow, so torches and doors stay in place.
     private boolean canWaterFlowInto(BlockType target, int incomingStrength) {
         if (target == BlockType.AIR) {
             return true;
@@ -556,6 +562,7 @@ public final class World implements AutoCloseable {
         scheduleWaterCell(x, y, z - 1);
     }
 
+    // Queue only water cells inside loaded terrain, ignoring duplicates until their turn arrives.
     private void scheduleWaterCell(int x, int y, int z) {
         if (!WorldBounds.containsCell(x, y, z) || !peekBlock(x, y, z).isWaterBlock()) {
             return;
@@ -563,8 +570,8 @@ public final class World implements AutoCloseable {
         scheduledWaterCells.add(packWaterCell(x, y, z));
     }
 
-    // Pack signed 26-bit X/Z and unsigned 12-bit Y; version 4 saves store this exact format.
-    // Coordinates outside those ranges cannot be represented without truncation.
+    // Version 4 saves pack each queued cell into one 64-bit value.
+    // X and Z use 26 signed bits each, and Y uses 12 unsigned bits.
     private static long packWaterCell(int x, int y, int z) {
         if (!WorldBounds.containsCell(x, y, z)) {
             throw new IllegalArgumentException("Water cell outside supported world bounds");
@@ -576,6 +583,7 @@ public final class World implements AutoCloseable {
         return (int) (packed >> 38);
     }
 
+    // Shift past X and keep the sign of Z so cells north of the origin decode correctly.
     private static int unpackWaterZ(long packed) {
         return (int) (packed << 26 >> 38);
     }
@@ -584,8 +592,8 @@ public final class World implements AutoCloseable {
         return (int) (packed & 0xFFF);
     }
 
-    // Corner changes also affect diagonal chunk meshes because smooth light and AO sample diagonal
-    // cells.
+    // Mark adjacent meshes for rebuilding after a change at a chunk edge.
+    // Include diagonal neighbors at corners because their shading uses the changed cell too.
     void markNeighborMeshesDirty(Chunk chunk, int localX, int localZ) {
         int minDx = localX == 0 ? -1 : 0;
         int maxDx = localX == GameConfig.CHUNK_SIZE - 1 ? 1 : 0;
@@ -600,8 +608,7 @@ public final class World implements AutoCloseable {
         }
     }
 
-    // Reschedule both sides when a neighbor loads so water previously stopped at that boundary can
-    // continue.
+    // Resume water flow across the four edges of a newly loaded chunk.
     private void scheduleWaterBorders(Chunk chunk) {
         scheduleWaterBorder(chunk, getChunkIfLoaded(chunk.chunkX() - 1, chunk.chunkZ()), -1, 0);
         scheduleWaterBorder(chunk, getChunkIfLoaded(chunk.chunkX() + 1, chunk.chunkZ()), 1, 0);
@@ -609,6 +616,7 @@ public final class World implements AutoCloseable {
         scheduleWaterBorder(chunk, getChunkIfLoaded(chunk.chunkX(), chunk.chunkZ() + 1), 0, 1);
     }
 
+    // Pair opposite edge cells and queue any water found on either side of the shared border.
     private void scheduleWaterBorder(Chunk chunk, Chunk neighbor, int dx, int dz) {
         if (neighbor == null) {
             return;
@@ -630,6 +638,7 @@ public final class World implements AutoCloseable {
         }
     }
 
+    // Only mark loaded chunks so editing an edge can request a new mesh without generating terrain.
     private void markChunkMeshDirty(int chunkX, int chunkZ) {
         Chunk chunk = getChunkIfLoaded(chunkX, chunkZ);
         if (chunk != null) {
@@ -637,6 +646,8 @@ public final class World implements AutoCloseable {
         }
     }
 
+    // Find the highest solid block above layer zero, ignoring leaves and water.
+    // Generate the chunk if needed and fall back to height 1 if the column has no suitable block.
     public int topSolidY(int worldX, int worldZ) {
         WorldBounds.requireBlock(worldX, worldZ);
         int chunkX = chunkCoord(worldX);
@@ -654,7 +665,8 @@ public final class World implements AutoCloseable {
         return 1;
     }
 
-    // Prefer a broad forest region, then search for safe ground; these checks may generate chunks.
+    // Look for safe ground in a large forest first, then search around the origin.
+    // Checking actual blocks at a candidate position can generate chunks.
     public Vector3f defaultSpawn(Vector3f out) {
         if (trySpawnInLargeForest(out)) {
             return out;
@@ -690,15 +702,13 @@ public final class World implements AutoCloseable {
             return out;
         }
 
-        // Last-resort fallback above the origin's top solid cell; this position has not passed the
-        // safe-spawn checks.
+        // As a last resort, use the origin even though it failed the safety checks.
         int fallbackY = topSolidY(fallbackX, fallbackZ);
         out.set(fallbackX + 0.5f, fallbackY + SPAWN_Y_OFFSET, fallbackZ + 0.5f);
         return out;
     }
 
-    // Choose a broad forest region from surface samples before performing local standability
-    // checks.
+    // Score possible forest centers in expanding squares before checking the ground in the best area.
     private boolean trySpawnInLargeForest(Vector3f out) {
         int[] bestScore = new int[] { Integer.MIN_VALUE };
         int[] bestX = new int[] { 0 };
@@ -720,7 +730,7 @@ public final class World implements AutoCloseable {
                 evaluateForestSpawnCandidate(radius, z, bestScore, bestX, bestZ, foundForestRegion);
             }
 
-            // Stop searching once the score reaches the preferred-region threshold.
+            // Stop after the first ring that meets the preferred forest score.
             if (foundForestRegion[0] && bestScore[0] >= 290) {
                 break;
             }
@@ -733,7 +743,7 @@ public final class World implements AutoCloseable {
         return trySpawnNearForestCenter(out, bestX[0], bestZ[0]);
     }
 
-    // Use one-element arrays so this helper can update the best candidate across calls.
+    // Store the best score and coordinates in one-element arrays so later calls can improve them.
     private void evaluateForestSpawnCandidate(
             int x, int z, int[] bestScore, int[] bestX, int[] bestZ, boolean[] foundForestRegion) {
         int score = terrainGenerator.forestSpawnRegionScore(x, z);
@@ -745,6 +755,7 @@ public final class World implements AutoCloseable {
         }
     }
 
+    // Search the edges of increasingly large squares and use the first safe point sampled.
     private boolean tryFindNearestSafeSpawn(Vector3f out, int centerX, int centerZ, int maxRadius, int step) {
         for (int radius = step; radius <= maxRadius; radius += step) {
             for (int x = centerX - radius; x <= centerX + radius; x += step) {
@@ -762,7 +773,7 @@ public final class World implements AutoCloseable {
         return false;
     }
 
-    // Search near the forest center for safe ground with nearby sampled tree cover.
+    // Look near the forest center for a safe spot with trees nearby.
     private boolean trySpawnNearForestCenter(Vector3f out, int centerX, int centerZ) {
         if (trySpawnAtForestVisible(out, centerX, centerZ)) {
             return true;
@@ -785,8 +796,7 @@ public final class World implements AutoCloseable {
             }
         }
 
-        // If no candidate has enough sampled tree cover, accept safe ground without that cover
-        // requirement.
+        // If tree cover is too sparse, repeat the search using only the safety checks.
         for (int radius = 0; radius <= FOREST_LOCAL_SPAWN_RADIUS; radius += FOREST_LOCAL_SPAWN_STEP) {
             for (int x = centerX - radius; x <= centerX + radius; x += FOREST_LOCAL_SPAWN_STEP) {
                 if (trySpawnAt(out, x, centerZ - radius) || trySpawnAt(out, x, centerZ + radius)) {
@@ -805,8 +815,8 @@ public final class World implements AutoCloseable {
         return false;
     }
 
-    // Require safe ground and at least six sampled columns containing logs or leaves.
-    // This estimates nearby tree cover; it does not test line of sight.
+    // Accept safe ground only when the nearby samples suggest tree cover.
+    // A failed tree check can still leave the candidate position in out.
     private boolean trySpawnAtForestVisible(Vector3f out, int x, int z) {
         int y = topSolidY(x, z);
         if (!isSafeSpawnAt(x, y, z)) {
@@ -817,6 +827,8 @@ public final class World implements AutoCloseable {
         return hasNearbyForestCover(x, y, z);
     }
 
+    // Count each sampled column once if the ten cells above the floor include logs or leaves.
+    // Six such columns suggest nearby trees without guaranteeing a clear view of them.
     private boolean hasNearbyForestCover(int x, int y, int z) {
         int treeColumns = 0;
 
@@ -835,6 +847,7 @@ public final class World implements AutoCloseable {
         return treeColumns >= 6;
     }
 
+    // Center the player over the selected block only if the floor and headroom checks pass.
     private boolean trySpawnAt(Vector3f out, int x, int z) {
         int y = topSolidY(x, z);
         if (!isSafeSpawnAt(x, y, z)) {
@@ -845,7 +858,8 @@ public final class World implements AutoCloseable {
         return true;
     }
 
-    // Reuse the already computed floor height when checking spawn clearance.
+    // Check for a solid floor above sea level, excluding leaves.
+    // The player needs two empty cells above that floor.
     private boolean isSafeSpawnAt(int x, int y, int z) {
         if (y <= seaLevel()) {
             return false;
@@ -861,8 +875,9 @@ public final class World implements AutoCloseable {
         return feet == BlockType.AIR && head == BlockType.AIR;
     }
 
-    // Step through candidate cells, then intersect actual render boxes so gaps in partial blocks do
-    // not block the ray.
+    // Follow the ray through cells and test the actual block shapes so it can pass through gaps.
+    // Ignore air and water and return null for an invalid ray or a miss.
+    // Checking blocks within the build height can generate and light a chunk even when the ray misses.
     public RaycastHit raycast(Vector3f origin, Vector3f direction, float maxDistance) {
         if (!WorldBounds.containsPosition(origin.x, origin.y, origin.z) || !direction.isFinite()
                 || !Float.isFinite(maxDistance) || maxDistance < 0 || maxDistance > WorldBounds.MAX_RAY_DISTANCE) {
@@ -885,6 +900,7 @@ public final class World implements AutoCloseable {
         int stepY = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
         int stepZ = dz > 0 ? 1 : (dz < 0 ? -1 : 0);
 
+        // A ray parallel to a grid plane never crosses it, so that axis gets an infinite step distance.
         double invDx = dx == 0.0f ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dx);
         double invDy = dy == 0.0f ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dy);
         double invDz = dz == 0.0f ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dz);
@@ -897,8 +913,8 @@ public final class World implements AutoCloseable {
                 : (dz > 0 ? (z + 1.0 - origin.z) * invDz : (origin.z - z) * invDz);
 
         double traveled = 0.0;
-        // Each axis crosses at most distance*abs(direction) cell boundaries, plus the start cell.
-        // The hard iteration bound also protects the loop if future arithmetic stops advancing.
+        // Estimate the step limit from the distance along each axis.
+        // Allow for the starting cell and a partial step on each axis.
         int remainingSteps = (int) Math.ceil(maxDistance * ((double) Math.abs(dx) + Math.abs(dy) + Math.abs(dz))) + 4;
 
         // Stop at the finite world boundary, without generating any out-of-range chunks.
@@ -919,6 +935,7 @@ public final class World implements AutoCloseable {
                 return hit;
             }
 
+            // Cross the nearest cell boundary and advance the next crossing distance on that axis.
             if (tx < ty) {
                 if (tx < tz) {
                     x += stepX;
@@ -945,10 +962,9 @@ public final class World implements AutoCloseable {
         return null;
     }
 
-    // Intersect the ray intervals allowed by each axis-aligned box face; reject the box if near
-    // exceeds far.
-    // The latest entry axis supplies the hit normal. Starting inside a box leaves distance and
-    // normal at zero.
+    // Find the closest box whose X, Y, and Z ranges all contain the ray at the same distance.
+    // The axis with the latest entry tells us which way the hit face points.
+    // A ray starting inside a box has zero hit distance and a zero normal.
     private static RaycastHit intersectBlock(int x, int y, int z, BlockType block, Vector3f origin,
             float dx, float dy, float dz, float maxDistance) {
         if (block == BlockType.AIR || block.isWaterBlock()) {
@@ -966,6 +982,7 @@ public final class World implements AutoCloseable {
                 float direction = axis == 0 ? dx : axis == 1 ? dy : dz;
                 float min = axis == 0 ? x + bounds.minX() : axis == 1 ? y + bounds.minY() : z + bounds.minZ();
                 float max = axis == 0 ? x + bounds.maxX() : axis == 1 ? y + bounds.maxY() : z + bounds.maxZ();
+                // A ray that never moves along this axis must already be inside its range.
                 if (direction == 0.0f) {
                     if (start < min || start > max) {
                         missed = true;
@@ -982,6 +999,7 @@ public final class World implements AutoCloseable {
                     normalSign = direction > 0 ? -1 : 1;
                 }
                 far = Math.min(far, Math.max(entry, exit));
+                // The ray misses if it leaves one axis range before it enters another.
                 if (near > far) {
                     missed = true;
                     break;
@@ -997,9 +1015,9 @@ public final class World implements AutoCloseable {
         return closest;
     }
 
-    // Version additions: v1 seed/chunks, v2 respawn, v3 time, v4 water queue and tick timer.
-    // Write and force a temporary file before atomic replacement; clear dirty flags only after
-    // replacement succeeds.
+    // Saving requires a successful initialize() call and an open session with a valid file lock.
+    // Write the world to a temporary file and flush it to disk before replacing the save.
+    // Clear the pending changes only after the replacement succeeds.
     public void save() {
         if (!initialized || closed || sessionLock == null || !sessionLock.isValid()) {
             throw new IllegalStateException("Saving requires an open world session: " + worldFile);
@@ -1011,6 +1029,8 @@ public final class World implements AutoCloseable {
             temporary = Files.createTempFile(target.getParent(), "world-", ".tmp");
             try (DataOutputStream out = new DataOutputStream(
                     new BufferedOutputStream(Files.newOutputStream(temporary)))) {
+                // Version 1 stored the seed and chunks, version 2 added respawn, and version 3 added time.
+                // Version 4 also stores the water timer and queue after the chunks.
                 out.writeInt(SAVE_MAGIC);
                 out.writeInt(SAVE_VERSION);
                 out.writeLong(seed);
@@ -1022,7 +1042,7 @@ public final class World implements AutoCloseable {
                 }
                 out.writeFloat(timeOfDay);
                 out.writeInt(chunks.size());
-                // Reuse one chunk-sized buffer. Absolute transfers leave its position at zero.
+                // Write each chunk at offset zero so one buffer can serve the entire save.
                 byte[] blockBytes = new byte[Chunk.BLOCK_COUNT * Short.BYTES];
                 ShortBuffer blockIds = ByteBuffer.wrap(blockBytes).order(ByteOrder.BIG_ENDIAN).asShortBuffer();
                 for (Chunk chunk : chunks.values()) {
@@ -1042,9 +1062,8 @@ public final class World implements AutoCloseable {
             try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
                 channel.force(true);
             }
-            // Require atomic replacement; filesystems that do not support it cause the save to
-            // fail.
-            // Do not fall back to overwriting the existing file in place.
+            // Fail if the file system cannot replace the save in one atomic move.
+            // Overwriting the old file directly could leave a partial save.
             Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             temporary = null;
             for (Chunk chunk : chunks.values()) {
@@ -1064,8 +1083,8 @@ public final class World implements AutoCloseable {
         }
     }
 
-    // Only a missing file means a new world; corrupt, unsupported, or unreadable saves must fail
-    // instead of being replaced.
+    // Return false only for a missing save so the caller can start a new world.
+    // Reject unreadable, corrupt, or unsupported files to avoid overwriting them.
     private boolean load() {
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(worldFile)))) {
             long fileSize = Files.size(worldFile);
@@ -1090,8 +1109,8 @@ public final class World implements AutoCloseable {
             }
 
             int count = in.readInt();
-            // Bound the declared count by the minimum record size before reading chunks.
-            // Each record needs 12 bytes for X, Z, and block count, plus its block IDs.
+            // Reject a chunk count that cannot fit in this file.
+            // Each chunk needs 12 bytes for X, Z, and block count, plus the block IDs.
             if (count < 0 || count > fileSize / (12L + Chunk.BLOCK_COUNT * Short.BYTES)) {
                 throw new IOException("Invalid chunk count: " + count);
             }
@@ -1146,8 +1165,8 @@ public final class World implements AutoCloseable {
                 throw new IOException("Unexpected data after world save");
             }
 
-            // Apply loaded state only after validating the whole file; restore all chunks before
-            // rebuilding cross-chunk lighting.
+            // Update the live world only after the entire file passes validation.
+            // Restore every chunk before rebuilding lighting across their borders.
             seed = loadedSeed;
             terrainGenerator = new TerrainGenerator(seed, 62);
             savedRespawnPosition.set(loadedPosition);
@@ -1171,8 +1190,8 @@ public final class World implements AutoCloseable {
         }
     }
 
-    // Older saves lack a water queue; schedule flowing water and sources that can spread instead of
-    // queuing every ocean cell.
+    // Saves before version 4 lack a water queue.
+    // Queue flowing water and sources with room to spread so most ocean cells can stay idle.
     private void restoreLegacyWaterSimulation() {
         for (Chunk chunk : chunks.values()) {
             for (int y = 0; y < GameConfig.CHUNK_HEIGHT; y++) {
@@ -1209,12 +1228,12 @@ public final class World implements AutoCloseable {
         return Math.floorDiv(worldCoord, GameConfig.CHUNK_SIZE);
     }
 
-    // With a floor-divided chunk coordinate, subtraction produces a local coordinate in [0,
-    // CHUNK_SIZE).
+    // Subtract the chunk origin to get a local coordinate from 0 through CHUNK_SIZE minus one.
     static int localCoord(int worldCoord, int chunkCoord) {
         return worldCoord - chunkCoord * GameConfig.CHUNK_SIZE;
     }
 
+    // Correct the cast for negative fractions so the ray starts in the cell containing its origin.
     private int fastFloor(float value) {
         int i = (int) value;
         return value < i ? i - 1 : i;

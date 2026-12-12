@@ -9,7 +9,9 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check which chunks the camera can see and when clouds belong behind the world.
 class WorldRenderBoundsTest {
+    // Check the first and last cells on each axis so the chunk box includes overhanging shapes.
     @Test
     void chunkBoundsContainEverySupportedShapeAtItsOuterCells() {
         var chunk = WorldRenderer.CHUNK_RENDER_BOUNDS;
@@ -25,6 +27,8 @@ class WorldRenderBoundsTest {
         }
     }
 
+    // Aim above the top row so a box ending at build height would hide the visible fence top.
+    // The expanded box must keep this chunk visible and still reject a distant one.
     @Test
     void fenceAboveBuildHeightRemainsVisibleAndDistantChunkIsCulled() {
         Camera camera = new Camera();
@@ -38,6 +42,7 @@ class WorldRenderBoundsTest {
         assertFalse(WorldRenderer.chunkVisible(frustum, 10_000, 10_000));
     }
 
+    // At cloud height, use the same draw order as just below the clouds.
     @Test
     void cloudOrderingChangesWhenTheCameraCrossesThePlane() {
         assertTrue(WorldRenderer.cloudsBehindWorld(149.999f));

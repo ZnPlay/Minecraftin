@@ -23,18 +23,17 @@ import java.util.Locale;
 import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.opengl.GL33C.*;
 
-// Coordinate window setup, world initialization, input, simulation, rendering, and shutdown.
+// Run the game from window creation through the last save and resource cleanup.
 public final class Game {
     private static final String MODE_LABEL = GameConfig.CREATIVE_MODE_ONLY ? "CREATIVE" : "SURVIVAL";
 
-    // Walking bob changes the camera and targeting ray origin, but not the player's collision
-    // position.
+    // Walking shifts the camera and the targeting ray without shifting the player's collision box.
     private static final float WALK_BOB_VERTICAL_BASE = 0.020f;
     private static final float WALK_BOB_VERTICAL_SCALE = 0.024f;
     private static final float WALK_BOB_HORIZONTAL_FACTOR = 0.60f;
     private static final float WALK_BOB_RESET_SPEED = 8.0f;
 
-    // Hotbar order matches number keys 1 through 9; inventory selection can replace these defaults.
+    // Keys 1 through 9 select these slots, and the inventory can replace their contents.
     private final BlockType[] hotbar = {
             BlockType.GRASS,
             BlockType.DIRT,
@@ -75,12 +74,12 @@ public final class Game {
     private static final float HOTBAR_LABEL_SECONDS = 2.0f;
     private float hotbarLabelTimer;
 
-    // Remember cursor capture state so closing the inventory can restore first-person control.
     private boolean creativeInventoryOpen;
+    // Remember whether the mouse controlled the camera before the inventory opened.
     private boolean recaptureCursorAfterInventory;
     private int creativeInventoryPage;
 
-    // The chest is currently an empty UI; it has no stored items or slot interactions.
+    // The chest panel shows empty slots and cannot store or move items.
     private boolean chestOpen;
     private boolean recaptureCursorAfterChest;
 
@@ -104,8 +103,8 @@ public final class Game {
 
     private boolean debugOverlayVisible;
 
-    // Save on exit only after world initialization succeeds; record respawn only after player
-    // placement succeeds.
+    // Skip the final save if the world failed to load.
+    // Only record a new respawn point after placing the player successfully.
     private boolean worldInitialized;
     private boolean playerSpawnInitialized;
 
@@ -121,10 +120,12 @@ public final class Game {
         this.world = java.util.Objects.requireNonNull(world);
     }
 
+    // Open the window and world, restore the player, then run the game loop.
+    // The resource scope releases everything in reverse order even if startup fails.
     public void run() {
         try (ResourceScope resources = new ResourceScope()) {
-            // Register the window before create() so partial initialization can be cleaned up.
-            // Register GPU resources later so they close before the window destroys its context.
+            // Register the window first so a failed setup still closes it.
+            // Graphics resources must be released while the window's OpenGL context is available.
             resources.add(window);
             Throwable primaryFailure = null;
             try {
@@ -137,11 +138,11 @@ public final class Game {
                 world.initialize();
                 worldInitialized = true;
 
-                // The HUD borrows the world renderer's atlas, so it must close before the renderer.
+                // The on-screen display shares the world renderer's texture atlas and must close first.
                 worldRenderer = resources.add(new WorldRenderer());
                 hudRenderer = resources.add(new HudRenderer(worldRenderer.atlas()));
 
-                // Use the saved exit position when present; otherwise compute a new spawn point.
+                // Start at the saved exit position if available, or ask the world for a spawn point.
                 Vector3f spawn = new Vector3f();
                 if (!world.tryGetSavedRespawnPosition(spawn)) {
                     world.defaultSpawn(spawn);
@@ -166,9 +167,9 @@ public final class Game {
         }
     }
 
+    // Try one last save if an error interrupts play after the world loads.
+    // If saving also fails, attach the save error to the original error so both remain available.
     private void saveOnUnexpectedExit(Throwable primaryFailure) {
-        // Normal exits have already saved or explicitly discarded. During another failure,
-        // preserve the original error and attach any final-save error as suppressed evidence.
         if (!worldInitialized || saves.exitReady()) return;
         try {
             if (playerSpawnInitialized) {
@@ -183,6 +184,7 @@ public final class Game {
         }
     }
 
+    // Use depth to hide surfaces behind closer ones and use opacity to blend their colors.
     private void initGraphicsState() {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
@@ -194,14 +196,16 @@ public final class Game {
         glDisable(GL_CULL_FACE);
     }
 
+    // Read input, update the world and draw each frame.
+    // Keep the window open after a failed exit save so the player can choose what to do.
     private void loop() {
         double lastTime = glfwGetTime();
 
         while (!saves.exitReady()) {
             double now = glfwGetTime();
 
-            // Cap the simulation step to limit collision movement after a stalled frame.
-            // Time beyond the cap is dropped, so simulation timers may lag wall-clock time.
+            // Limit each update to 50 milliseconds so a slow frame cannot move the player too far.
+            // Discarding the extra time can make game timers run behind real time.
             float delta = (float) Math.min(0.05, now - lastTime);
             lastTime = now;
 
@@ -214,7 +218,8 @@ public final class Game {
             handleInputState();
             if (saves.exitReady()) break;
 
-            // Load one extra ring for neighbor sampling and interactions near the render boundary.
+            // Load one extra ring to reduce missing neighbors at the edge of the view.
+            // Some diagonal neighbors still fall outside the circular loading radius.
             int playerChunkX = Math.floorDiv((int) Math.floor(player.position().x), GameConfig.CHUNK_SIZE);
             int playerChunkZ = Math.floorDiv((int) Math.floor(player.position().z), GameConfig.CHUNK_SIZE);
             if (playerChunkX != loadedCenterX || playerChunkZ != loadedCenterZ) {
@@ -234,7 +239,7 @@ public final class Game {
                 updateBlockInteraction(delta);
             }
 
-            // World time and water keep advancing while the cursor is released or a panel is open.
+            // The inventory and chest let time and water advance, but the exit prompt pauses both.
             if (!saves.exitPromptOpen()) {
                 world.update(delta);
                 worldRenderer.update(delta);
@@ -251,9 +256,8 @@ public final class Game {
             window.swapBuffers();
             input.endFrame();
 
-            // Autosave is triggered by modified blocks or respawn state; a successful save writes
-            // all loaded chunks.
-            // A failed autosave remains visible until a later save succeeds.
+            // Check for edits or a new respawn point every 20 seconds unless the exit prompt is open.
+            // A save writes all loaded chunks, and a failure stays visible until a save succeeds.
             autosaveTimer += delta;
             if (autosaveTimer >= 20.0f && !saves.exitPromptOpen()) {
                 if (world.hasPendingSave()) {
@@ -264,6 +268,8 @@ public final class Game {
         }
     }
 
+    // While the exit prompt is open, send input only to that prompt.
+    // Otherwise, let the active panel handle its controls before any world interaction.
     private void handleInputState() {
         if (saves.exitPromptOpen()) {
             handleSavePrompt();
@@ -275,7 +281,7 @@ public final class Game {
         if (input.wasFocusLost() || !cursorCaptured) {
             player.resetControlSequence();
         }
-        // Allow the debug overlay to toggle even while a panel is open.
+        // Allow F3 in the inventory and chest as well as during play.
         if (input.wasKeyPressed(GLFW_KEY_F3)) {
             debugOverlayVisible = !debugOverlayVisible;
         }
@@ -325,6 +331,7 @@ public final class Game {
         }
     }
 
+    // Reset mouse movement and the Space double-tap timer when switching between aiming and menus.
     private void setCursorCaptured(boolean captured) {
         player.resetControlSequence();
         cursorCaptured = captured;
@@ -335,6 +342,7 @@ public final class Game {
         input.resetMouseTracking();
     }
 
+    // Map the number keys to hotbar slots and briefly display the chosen block's name.
     private void handleHotbarKeySelection() {
         for (int i = 0; i < hotbar.length && i < 9; i++) {
             int key = GLFW_KEY_1 + i;
@@ -345,8 +353,9 @@ public final class Game {
         }
     }
 
+    // Use the same slot layout as the renderer to copy a clicked block into the active hotbar slot.
     private void handleCreativeInventorySelection() {
-        // Consume scrolling once here; the world hotbar handler is skipped while inventory is open.
+        // Scrolling here changes inventory pages while leaving the selected hotbar slot alone.
         double scroll = input.consumeScrollDeltaY();
         if (scroll != 0.0) {
             int direction = scroll > 0.0 ? -1 : 1;
@@ -374,20 +383,21 @@ public final class Game {
         hotbar[hotbarIndex] = creativeBlocks[blockIndex];
         hotbarLabelTimer = HOTBAR_LABEL_SECONDS;
 
-        // Right-click selects and closes the inventory; left-click keeps it open.
+        // Right-click closes the inventory after selection, while left-click keeps it open.
         if (rightClick) {
             closeCreativeInventory(true);
         }
     }
 
+    // Free the cursor and show the page containing the selected block.
     private void openCreativeInventory() {
-        // Restore the prior cursor capture state when this panel closes.
         recaptureCursorAfterInventory = cursorCaptured;
         creativeInventoryOpen = true;
         setCursorCaptured(false);
         focusCreativePageOnSelectedBlock();
     }
 
+    // Restore camera control only if it was active before opening the inventory and the caller requests it.
     private void closeCreativeInventory(boolean recaptureIfNeeded) {
         if (!creativeInventoryOpen) {
             return;
@@ -400,15 +410,15 @@ public final class Game {
         recaptureCursorAfterInventory = false;
     }
 
+    // Close the inventory before opening a chest so only one panel controls the cursor.
     private void openChest() {
-        // Keep the chest and creative inventory mutually exclusive so they do not compete for
-        // cursor state.
         closeCreativeInventory(false);
         recaptureCursorAfterChest = cursorCaptured;
         chestOpen = true;
         setCursorCaptured(false);
     }
 
+    // Skip cursor capture when another prompt needs the mouse after the chest closes.
     private void closeChest(boolean recaptureIfNeeded) {
         if (!chestOpen) {
             return;
@@ -421,8 +431,8 @@ public final class Game {
         recaptureCursorAfterChest = false;
     }
 
+    // Find the page containing the active hotbar block, or keep the current page within valid bounds.
     private void focusCreativePageOnSelectedBlock() {
-        // Open the inventory on the page containing the currently selected hotbar block.
         BlockType selected = hotbar[hotbarIndex];
         for (int i = 0; i < creativeBlocks.length; i++) {
             if (creativeBlocks[i] == selected) {
@@ -437,17 +447,18 @@ public final class Game {
         creativeInventoryPage = Math.max(0, Math.min(page, creativeTotalPages - 1));
     }
 
+    // Invert the vertical mouse movement so moving the mouse up raises the view.
     private void applyLookFromMouse() {
         float yawDelta = (float) input.mouseDeltaX() * GameConfig.MOUSE_SENSITIVITY;
         float pitchDelta = (float) -input.mouseDeltaY() * GameConfig.MOUSE_SENSITIVITY;
         camera.rotate(yawDelta, pitchDelta);
     }
 
+    // Place the camera at eye level and add the visual motion of walking and climbing steps.
     private void updateCameraFromPlayer(float deltaSeconds) {
         updateWalkBob(deltaSeconds);
 
-        // Apply bobbing along the camera's right vector without moving the collision box.
-        // The step offset smooths camera height after the body steps upward.
+        // Apply sideways movement along the camera's right axis so it follows the direction of view.
         Vector3f right = camera.right(tmpCameraRight);
         camera.setPosition(
                 player.position().x + right.x * walkBobHorizontal,
@@ -455,6 +466,7 @@ public final class Game {
                 player.position().z + right.z * walkBobHorizontal);
     }
 
+    // Use walking speed to set the rhythm and size of the camera's up-and-down and sideways motion.
     private void updateWalkBob(float deltaSeconds) {
         if (deltaSeconds <= 0.0f) {
             walkBobVertical = 0.0f;
@@ -487,12 +499,14 @@ public final class Game {
         walkBobHorizontal = (float) Math.cos(walkBobPhase) * amplitude * WALK_BOB_HORIZONTAL_FACTOR;
     }
 
+    // Trace a line from the camera to find the block within reach under the crosshair.
     private void updateTargetBlock() {
         tmpRayOrigin.set(camera.position());
         camera.forward(tmpRayDirection);
         targetedBlock = world.raycast(tmpRayOrigin, tmpRayDirection, GameConfig.BLOCK_REACH);
     }
 
+    // Handle breaking before placement so a second action uses the newly exposed target.
     private void updateBlockInteraction(float deltaSeconds) {
         breakCooldown -= deltaSeconds;
         placeCooldown -= deltaSeconds;
@@ -503,11 +517,11 @@ public final class Game {
                 return;
             }
             suppressInteractionUntilRelease = false;
-            // Discard this whole frame, including a press and release delivered together.
+            // Skip this frame even if a press and release arrived together.
             return;
         }
 
-        // A fresh press acts immediately; cooldowns only limit held-button repetition.
+        // A fresh press acts immediately because the delay applies only to held buttons.
         if (input.wasMousePressed(GLFW_MOUSE_BUTTON_LEFT)) {
             breakCooldown = 0.0f;
         }
@@ -515,7 +529,7 @@ public final class Game {
             placeCooldown = 0.0f;
         }
 
-        // Held left-click repeats breaking, except for bedrock.
+        // Holding the left button repeats the break action, but bedrock stays intact.
         if (targetedBlock != null
                 && (input.wasMousePressed(GLFW_MOUSE_BUTTON_LEFT) || input.isMouseDown(GLFW_MOUSE_BUTTON_LEFT))
                 && breakCooldown <= 0.0f) {
@@ -542,6 +556,7 @@ public final class Game {
         }
     }
 
+    // Doors, trapdoors and chests use the click even if the player blocks a door from moving.
     private boolean interactWithTargetedBlock() {
         BlockType block = targetedBlock.block();
 
@@ -563,9 +578,9 @@ public final class Game {
         return false;
     }
 
+    // Check that the door halves match and that neither new shape would overlap the player.
+    // Update both halves only after these checks pass.
     private void toggleDoorBlock() {
-        // Validate both halves before toggling a door so malformed pairs cannot modify unrelated
-        // blocks.
         int x = targetedBlock.x();
         int y = targetedBlock.y();
         int z = targetedBlock.z();
@@ -589,8 +604,8 @@ public final class Game {
         world.setBlock(x, bottomY + 1, z, newTop);
     }
 
+    // Leave the trapdoor in place if its new shape would overlap the player.
     private void toggleTrapdoorBlock() {
-        // Reject a trapdoor toggle if its new collision shape would overlap the player.
         int x = targetedBlock.x();
         int y = targetedBlock.y();
         int z = targetedBlock.z();
@@ -625,7 +640,7 @@ public final class Game {
         }
     }
 
-    // Convert palette entries to placed variants before checking their actual collision shapes.
+    // Choose the block's facing before checking whether its shape fits the target space.
     private void placeSelectedBlock(int x, int y, int z) {
         BlockType selected = hotbar[hotbarIndex];
         int facing = selected == BlockType.LADDER ? ladderFacingFromTargetNormal() : facingFromCamera();
@@ -644,8 +659,8 @@ public final class Game {
     }
 
     // Check space for both door halves before placing either one.
-    // If the upper write returns false, clear the new lower half to AIR; exceptions do not trigger
-    // this cleanup.
+    // If placing the top returns false, replace the new bottom half with air.
+    // An exception skips this cleanup.
     private void placeDoorBlock(int x, int y, int z, BlockType bottom) {
         BlockType top = bottom.doorTopVariant();
         int topY = y + 1;
@@ -659,7 +674,8 @@ public final class Game {
         }
     }
 
-    // Placement can replace air or water, but the new collision shape must not overlap the player.
+    // Only air or water can be replaced, and the new shape must leave room for the player.
+    // Checking a valid cell can generate and light its chunk even when placement is rejected.
     private boolean canPlaceAt(int x, int y, int z, BlockType type) {
         if (!WorldBounds.containsCell(x, y, z)) {
             return false;
@@ -669,7 +685,8 @@ public final class Game {
         return (current == BlockType.AIR || current.isWaterBlock()) && !player.intersectsBlock(x, y, z, type);
     }
 
-    // Facing indices are shared with BlockType: 0 = north, 1 = east, 2 = south, 3 = west.
+    // Choose the main horizontal direction of the camera, favoring the Z axis on a tie.
+    // BlockType numbers north, east, south and west from 0 through 3.
     private int facingFromCamera() {
         camera.forward(tmpRayDirection);
         float absX = Math.abs(tmpRayDirection.x);
@@ -681,7 +698,7 @@ public final class Game {
         return tmpRayDirection.z >= 0.0f ? 2 : 0;
     }
 
-    // Attach ladders to the selected side face; top/bottom hits fall back to camera facing.
+    // Choose the ladder's side from the hit face, using the camera direction for top or bottom hits.
     private int ladderFacingFromTargetNormal() {
         if (targetedBlock.normalZ() > 0) {
             return 0;
@@ -698,7 +715,7 @@ public final class Game {
         return facingFromCamera();
     }
 
-    // Return null when debug output is hidden so the HUD skips it.
+    // Build the F3 display from the player's position and local conditions, or return null if hidden.
     private String[] buildDebugLines() {
         if (!debugOverlayVisible) {
             return null;
@@ -735,6 +752,7 @@ public final class Game {
         };
     }
 
+    // Show the average frame rate and current game state in the window title about once per second.
     private void updateDebugTitle(double now) {
         fpsFrames++;
 
@@ -744,7 +762,6 @@ public final class Game {
 
         double elapsed = now - fpsTimer;
 
-        // Throttle title updates to about once per second.
         if (elapsed >= 1.0) {
             sampleResources();
             int fps = (int) Math.round(fpsFrames / elapsed);
@@ -765,6 +782,7 @@ public final class Game {
         }
     }
 
+    // Save the player's location before exiting and release the cursor if the save fails.
     private void requestExit() {
         world.setRespawnPosition(player.position().x, player.position().y, player.position().z);
         if (!safeSaveWorld(true)) {
@@ -775,6 +793,8 @@ public final class Game {
         }
     }
 
+    // After an exit save fails, R retries and Escape goes back one step.
+    // Press D and then Y to confirm leaving without saving.
     private void handleSavePrompt() {
         if (input.wasKeyPressed(GLFW_KEY_ESCAPE)) {
             saves.cancel();
@@ -788,6 +808,7 @@ public final class Game {
         }
     }
 
+    // Record the save result for the next frame and send any error details to the console.
     private boolean safeSaveWorld(boolean exiting) {
         boolean saved = saves.attempt(world::save, exiting);
         if (!saved) {
@@ -798,6 +819,7 @@ public final class Game {
         return saved;
     }
 
+    // Sample Java heap usage and the save file size for the on-screen display.
     private void sampleResources() {
         Runtime runtime = Runtime.getRuntime();
         sampledHeapUsed = runtime.totalMemory() - runtime.freeMemory();
@@ -806,10 +828,11 @@ public final class Game {
             var path = Paths.get(GameConfig.WORLD_FILE);
             savedFileBytes = Files.exists(path) ? Files.size(path) : 0;
         } catch (java.io.IOException ignored) {
-            // A size read is telemetry only; it must not change a successful save result.
+            // Keep the save result even if the file size is unavailable.
         }
     }
 
+    // Show save errors and resource warnings even when the F3 display is hidden.
     private String[] buildOverlayLines() {
         List<String> lines = new ArrayList<>();
         if (saves.hasFailure()) {
@@ -841,6 +864,7 @@ public final class Game {
         return lines.isEmpty() ? null : lines.toArray(String[]::new);
     }
 
+    // Move toward the target by at most delta without overshooting it.
     private float approach(float current, float target, float delta) {
         if (current < target) {
             return Math.min(current + delta, target);

@@ -2,12 +2,11 @@ package com.minecraftin.clone.util;
 
 import java.util.NoSuchElementException;
 
-// Primitive ring queue for lighting propagation, avoiding boxed Long values.
+// Store lighting updates in arrival order using a single array of primitive long values.
 public final class LongQueue {
 
     private long[] data;
-    // head is the next read position; tail is the next write position, with both wrapping at
-    // capacity.
+    // Read from head and write at tail, wrapping each index back to zero at the end of the array.
     private int head;
     private int tail;
     private int size;
@@ -20,6 +19,7 @@ public final class LongQueue {
         return size == 0;
     }
 
+    // Reuse space freed by earlier reads and grow the array only when all slots are full.
     public void add(long value) {
         if (size == data.length) {
             grow();
@@ -32,7 +32,7 @@ public final class LongQueue {
         size++;
     }
 
-    // Removing from an empty queue throws NoSuchElementException.
+    // Remove the oldest value or throw NoSuchElementException if the queue is empty.
     public long poll() {
         if (isEmpty()) {
             throw new NoSuchElementException("Queue is empty");
@@ -46,13 +46,15 @@ public final class LongQueue {
         return value;
     }
 
+    // Forget all queued updates while keeping the array for the next lighting pass.
     public void clear() {
         head = 0;
         tail = 0;
         size = 0;
     }
 
-    // Flatten the wrapped contents in FIFO order before resetting head and tail.
+    // Copy the oldest entries first, then copy any entries that wrapped back to the start.
+    // The new array holds the same queue in a single stretch starting at index zero.
     private void grow() {
         long[] next = new long[data.length * 2];
         int first = Math.min(size, data.length - head);

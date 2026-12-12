@@ -33,6 +33,7 @@ public final class InputState {
 
     private boolean focusLost;
 
+    // Keep a press visible for the whole frame even if the key is released before the next update.
     private final GLFWKeyCallbackI keyCallback = (window, key, scancode, action, mods) -> {
         if (key < 0 || key >= keys.length) {
             return;
@@ -46,6 +47,7 @@ public final class InputState {
         }
     };
 
+    // Track both quick clicks and buttons held across frames.
     private final GLFWMouseButtonCallbackI mouseCallback = (window, button, action, mods) -> {
         if (button < 0 || button >= mousePressed.length) {
             return;
@@ -60,7 +62,7 @@ public final class InputState {
     };
 
     private final GLFWCursorPosCallbackI cursorCallback = (window, xpos, ypos) -> {
-        // Establish a baseline before accumulating movement.
+        // The first position counts as zero movement.
         if (firstMouse) {
             lastMouseX = xpos;
             lastMouseY = ypos;
@@ -76,6 +78,7 @@ public final class InputState {
 
     private final GLFWScrollCallbackI scrollCallback = (window, xOffset, yOffset) -> scrollDeltaY += yOffset;
 
+    // Clear held keys and buttons on focus loss because another window may receive their release events.
     private final GLFWWindowFocusCallbackI focusCallback = (window, focused) -> {
         if (!focused) {
             Arrays.fill(keys, false);
@@ -87,6 +90,7 @@ public final class InputState {
         resetMouseTracking();
     };
 
+    // Register the callbacks that collect input while GLFW processes window events.
     public void attach(long windowHandle) {
         glfwSetKeyCallback(windowHandle, keyCallback);
         glfwSetCursorPosCallback(windowHandle, cursorCallback);
@@ -95,6 +99,7 @@ public final class InputState {
         glfwSetWindowFocusCallback(windowHandle, focusCallback);
     }
 
+    // Report a loss of focus during this frame even if the window has already regained focus.
     public boolean wasFocusLost() {
         return focusLost;
     }
@@ -103,10 +108,12 @@ public final class InputState {
         return keyCode >= 0 && keyCode < keys.length && keys[keyCode];
     }
 
+    // A press counts for this frame even if the key has since been released.
     public boolean wasKeyPressed(int keyCode) {
         return keyCode >= 0 && keyCode < keysPressed.length && keysPressed[keyCode];
     }
 
+    // A quick click counts for this frame even when the button is already up.
     public boolean wasMousePressed(int button) {
         return button >= 0 && button < mousePressed.length && mousePressed[button];
     }
@@ -115,33 +122,34 @@ public final class InputState {
         return button >= 0 && button < mouseDown.length && mouseDown[button];
     }
 
+    // Return the net horizontal movement in window units across all cursor events since the last reset.
     public double mouseDeltaX() {
         return mouseDeltaX;
     }
 
+    // Return the net vertical movement in window units since the last reset, with positive values downward.
     public double mouseDeltaY() {
         return mouseDeltaY;
     }
 
-    // GLFW window coordinates, not framebuffer pixels; use window dimensions for HUD hit tests.
+    // Measure horizontal cursor position in the same units as the window width for HUD clicks.
     public double mouseX() {
         return lastMouseX;
     }
 
-    // GLFW window coordinates, not framebuffer pixels; use window dimensions for HUD hit tests.
+    // Measure vertical cursor position in the same units as the window height for HUD clicks.
     public double mouseY() {
         return lastMouseY;
     }
 
-    // Consume accumulated vertical scrolling once; subsequent reads return zero until another
-    // event.
+    // Return the total vertical scroll since the last read or frame reset, then clear it.
     public double consumeScrollDeltaY() {
         double value = scrollDeltaY;
         scrollDeltaY = 0.0;
         return value;
     }
 
-    // Clear transient input only after all consumers have processed the frame.
+    // Clear presses, movement and scrolling after the frame while preserving held keys and buttons.
     public void endFrame() {
         focusLost = false;
         Arrays.fill(keysPressed, false);

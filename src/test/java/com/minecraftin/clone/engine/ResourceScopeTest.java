@@ -5,7 +5,9 @@ import java.util.ArrayList;
 import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check who closes resources and which errors reach the caller.
 final class ResourceScopeTest {
+    // Make the middle resource fail so the test can detect cleanup that stops too early.
     @Test
     void failureStillClosesEveryResourceInReverseOrder() {
         List<Integer> closed = new ArrayList<>();
@@ -19,6 +21,7 @@ final class ResourceScopeTest {
         assertDoesNotThrow(resources::close);
     }
 
+    // If setup fails, the caller must still see that error with the cleanup error attached.
     @Test
     void initializationFailureRemainsPrimaryWhenCleanupAlsoFails() {
         RuntimeException init = new RuntimeException("init");
@@ -33,6 +36,7 @@ final class ResourceScopeTest {
         assertArrayEquals(new Throwable[]{cleanup}, result.getSuppressed());
     }
 
+    // After release, the caller takes over cleanup even when the scope ends.
     @Test
     void releasedResourcesRemainOwnedByCaller() {
         List<Integer> closed = new ArrayList<>();

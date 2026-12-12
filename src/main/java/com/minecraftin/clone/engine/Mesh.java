@@ -2,8 +2,8 @@ package com.minecraftin.clone.engine;
 
 import static org.lwjgl.opengl.GL33C.*;
 
-// Attribute sizes define interleaved float data in shader location order.
-// Construct, update, draw, and close only while the owning OpenGL context is current.
+// Store vertices on the GPU and tell OpenGL how to read their attributes.
+// Create, update, draw and close the mesh with its OpenGL context active.
 public final class Mesh implements AutoCloseable {
     private final int vao;
     private final int vbo;
@@ -11,6 +11,8 @@ public final class Mesh implements AutoCloseable {
     private final int strideFloats;
     private int vertexCount;
 
+    // Each attribute size counts the floats for one shader input, in location order.
+    // Their sum is the stride, or the number of floats in one vertex.
     public Mesh(float[] vertices, int mode, int... attributeSizes) {
         if (attributeSizes.length == 0) {
             throw new IllegalArgumentException("attributeSizes must not be empty");
@@ -51,8 +53,7 @@ public final class Mesh implements AutoCloseable {
         }
     }
 
-    // Keep the constructor's vertex stride; changing it would invalidate the existing attribute
-    // layout.
+    // Replace the vertex data using the original layout so OpenGL still reads each attribute correctly.
     public void update(float[] vertices) {
         validateVertexLayout(vertices, strideFloats);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
@@ -64,6 +65,7 @@ public final class Mesh implements AutoCloseable {
         }
     }
 
+    // Use the stored layout and drawing mode to draw all vertices in one call.
     public void draw() {
         if (vertexCount == 0) {
             return;
@@ -79,6 +81,7 @@ public final class Mesh implements AutoCloseable {
         glDeleteVertexArrays(vao);
     }
 
+    // Reject incomplete vertices before uploading any data to the GPU.
     private static void validateVertexLayout(float[] vertices, int stride) {
         if (vertices.length % stride != 0) {
             throw new IllegalArgumentException("vertices length must be divisible by stride");

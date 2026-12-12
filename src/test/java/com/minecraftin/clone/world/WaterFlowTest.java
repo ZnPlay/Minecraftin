@@ -14,8 +14,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.fail;
 
-// Most cases use an elevated platform; the ocean-refill case searches natural terrain generated
-// from the fixed seed.
+// Most tests use a raised platform to control where water can flow.
+// The ocean test looks for existing water in terrain generated from a fixed seed.
 final class WaterFlowTest {
 
     @TempDir
@@ -23,16 +23,18 @@ final class WaterFlowTest {
 
     private World world;
 
-    // Platform center and the Y coordinate of the platform blocks.
+    // The platform is centered at (x, z) with its stone floor at floorY.
     private int x;
     private int z;
     private int floorY;
 
+    // Release the save file lock even if a water check fails.
     @AfterEach
     void closeSession() {
         if (world != null) world.close();
     }
 
+    // Start each case with the same terrain and an empty platform.
     @BeforeEach
     void setUp() {
         world = new World(tempDir.resolve("world.dat"), 20260219L);
@@ -66,13 +68,15 @@ final class WaterFlowTest {
         return platformY;
     }
 
-    // Advance water in 0.25-second simulation steps.
+    // Advance the world by a quarter of a second per step so water has time to spread or recede.
     private void tick(int ticks) {
         for (int i = 0; i < ticks; i++) {
             world.update(0.25f);
         }
     }
 
+    // Leave the only open side of the source facing an unloaded chunk.
+    // The flow must wait for that chunk to load and then cross the border on the next update.
     @Test
     void waterResumesWhenNeighborChunkLoads() {
         try (World borderWorld = new World(tempDir.resolve("border.dat"), 20260219L)) {
@@ -95,6 +99,7 @@ final class WaterFlowTest {
         }
     }
 
+    // Save immediately after placing the source so the first chance to spread comes after loading.
     @Test
     void sourceSavedBeforeFirstTickStillSpreadsAfterReload() {
         world.setBlock(x, floorY + 1, z, BlockType.WATER);
@@ -106,6 +111,8 @@ final class WaterFlowTest {
         assertEquals(7, world.getBlock(x + 1, floorY + 1, z).waterStrength());
     }
 
+    // Replace the source with stone and save before the next water update.
+    // The flow that lost its supply must still dry up after loading.
     @Test
     void recedingWaterContinuesAfterReload() {
         world.setBlock(x, floorY + 1, z, BlockType.WATER);
@@ -119,6 +126,7 @@ final class WaterFlowTest {
         assertFalse(world.getBlock(x + 3, floorY + 1, z).isWaterBlock());
     }
 
+    // Water flowing across a flat floor should lose one level of strength per block.
     @Test
     void placedSourceSpreadsOutward() {
         world.setBlock(x, floorY + 1, z, BlockType.WATER);
@@ -132,13 +140,14 @@ final class WaterFlowTest {
         assertEquals(4, world.getBlock(x + 4, floorY + 1, z).waterStrength(), "距離水源 4 格的強度應為 4");
     }
 
+    // Wait for water to reach a distant cell before cutting off its supply.
+    // Check that cells both near and far from the source dry up.
     @Test
     void blockingSourceMakesWaterRecede() {
         world.setBlock(x, floorY + 1, z, BlockType.WATER);
         tick(10);
         assertTrue(world.getBlock(x + 3, floorY + 1, z).isWaterBlock(), "前置條件：水已擴散開");
 
-        // Replace the source with stone; downstream flow should recede after losing its supply.
         world.setBlock(x, floorY + 1, z, BlockType.STONE);
         tick(20);
 
@@ -146,22 +155,22 @@ final class WaterFlowTest {
         assertFalse(world.getBlock(x + 3, floorY + 1, z).isWaterBlock(), "更遠處的水也應全部退去");
     }
 
+    // Remove a floor block under flowing water and check that the water drops into the new hole.
     @Test
     void waterFlowsIntoBrokenBlockHole() {
         world.setBlock(x, floorY + 1, z, BlockType.WATER);
         tick(6);
         assertTrue(world.getBlock(x + 2, floorY + 1, z).isWaterBlock(), "前置條件：水流到了洞的上方");
 
-        // Open a hole beneath existing water and verify downward flow.
         world.setBlock(x + 2, floorY, z, BlockType.AIR);
         tick(6);
 
         assertTrue(world.getBlock(x + 2, floorY, z).isWaterBlock(), "破壞方塊後水應自動流入空洞");
     }
 
+    // A supported cell between two water sources should become a third source.
     @Test
     void twoSourcesCreateInfiniteWater() {
-        // Two sources separated by a supported cell should turn that cell into a new source.
         world.setBlock(x - 1, floorY + 1, z, BlockType.WATER);
         world.setBlock(x + 1, floorY + 1, z, BlockType.WATER);
         tick(6);
@@ -169,10 +178,9 @@ final class WaterFlowTest {
         assertEquals(BlockType.WATER, world.getBlock(x, floorY + 1, z), "兩水源之間應生成新的水源");
     }
 
+    // Place the source on a raised stone block so water can fall to the platform below.
     @Test
     void waterfallDriesUpWhenSourceBlocked() {
-        // Place a source on a raised block over the platform center so water can fall to the
-        // platform below.
         int ledgeY = floorY + 4;
         world.setBlock(x, ledgeY, z, BlockType.STONE);
         world.setBlock(x, ledgeY + 1, z, BlockType.WATER);
@@ -181,7 +189,7 @@ final class WaterFlowTest {
         assertTrue(world.getBlock(x + 1, floorY + 1, z).isWaterBlock()
                 || world.getBlock(x + 1, ledgeY + 1, z).isWaterBlock(), "前置條件：水從高處流下");
 
-        // Remove the source, then verify the tested waterfall and pooling area dries.
+        // Replace the source with stone and check that the waterfall and the pool beneath it dry up.
         world.setBlock(x, ledgeY + 1, z, BlockType.STONE);
         tick(30);
 
@@ -197,10 +205,10 @@ final class WaterFlowTest {
         }
     }
 
+    // Find a surface cell with water sources on both sides and below it.
+    // After digging a hole, check that water returns and the cell becomes a source again.
     @Test
     void oceanHoleRefillsAndHealsToSource() {
-        // Find neighboring natural source cells and verify a removed surface cell refills as a
-        // source.
         int sea = world.seaLevel();
         for (int sx = 0; sx < 256; sx += 4) {
             for (int sz = 0; sz < 256; sz += 4) {
@@ -211,7 +219,7 @@ final class WaterFlowTest {
                     continue;
                 }
 
-                // Replace water with stone, then remove the stone to simulate digging underwater.
+                // Fill the surface cell with stone and dig it out to leave an empty space.
                 world.setBlock(sx, sea, sz, BlockType.STONE);
                 world.setBlock(sx, sea, sz, BlockType.AIR);
                 tick(8);

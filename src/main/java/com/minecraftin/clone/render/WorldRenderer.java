@@ -35,8 +35,8 @@ import java.util.concurrent.Executors;
 
 import static org.lwjgl.opengl.GL33C.*;
 
-// Own world-rendering GPU resources and background mesh jobs.
-// Use this renderer on the context-owning thread and close it before destroying the window.
+// Draw the world on the OpenGL thread while background workers build chunk geometry.
+// Close the renderer before destroying the window so OpenGL can free the GPU resources.
 public final class WorldRenderer implements AutoCloseable {
 
     // Blend sky colors over the day/night cycle.
@@ -44,22 +44,21 @@ public final class WorldRenderer implements AutoCloseable {
     private static final Vector3f NIGHT_SKY_COLOR = new Vector3f(0.015f, 0.025f, 0.07f);
     private static final Vector3f SUNSET_SKY_COLOR = new Vector3f(0.98f, 0.52f, 0.30f);
 
-    // Keep a minimum sky-light multiplier at night so exposed terrain remains visible.
+    // Keep some moonlight on exposed terrain even at midnight.
     private static final float MOONLIGHT_FLOOR = 0.13f;
 
-    // Fade toward the render radius to soften distant chunk boundaries; fog is based on each
-    // fragment's distance.
+    // Fade distant pixels into the sky color to soften the edges of the last visible chunks.
     private static final float FOG_FAR = GameConfig.RENDER_DISTANCE_CHUNKS * GameConfig.CHUNK_SIZE;
     private static final float FOG_NEAR = FOG_FAR * 0.6f;
 
-    // Move square sun and moon billboards around the camera in the X-Y plane.
+    // Move the square sun and moon around the camera in the X-Y plane.
     private static final float SKY_BODY_DISTANCE = 420.0f;
     private static final float SUN_HALF_SIZE = 36.0f;
     private static final float MOON_HALF_SIZE = 24.0f;
     private static final Vector3f SUN_COLOR = new Vector3f(1.0f, 0.97f, 0.82f);
     private static final Vector3f MOON_COLOR = new Vector3f(0.88f, 0.90f, 0.98f);
 
-    // Generate flat cloud cells from seeded noise and drift the layer toward positive X.
+    // Use the world seed to make a repeatable cloud pattern that drifts toward positive X.
     private static final float CLOUD_Y = 150.0f;
     private static final float CLOUD_CELL_SIZE = 12.0f;
     private static final int CLOUD_RADIUS_CELLS = 30;
@@ -73,7 +72,7 @@ public final class WorldRenderer implements AutoCloseable {
     private static final float SELECTION_OUTLINE_PADDING = 0.003f;
     private static final float SELECTION_OUTLINE_THICKNESS = 0.0092f;
 
-    // Bound debris count and lifetime to keep block breaking from accumulating particles.
+    // Limit both the number and lifetime of debris particles so breaking blocks cannot fill the scene.
     private static final int BREAK_PARTICLES_PER_BLOCK = 28;
     private static final int MAX_BREAK_PARTICLES = 512;
     private static final float BREAK_PARTICLE_GRAVITY = 5.2f;
@@ -81,9 +80,10 @@ public final class WorldRenderer implements AutoCloseable {
     // Cache Face.values() because it returns a new array on each call.
     private static final Face[] FACES = Face.values();
 
-    // Derive a conservative chunk box from every supported render shape, including overhangs.
+    // Reuse the same bounding box for every chunk, including blocks that extend past its edges.
     static final BlockBounds CHUNK_RENDER_BOUNDS = chunkRenderBounds();
 
+    // Find the farthest any block shape can reach from the first and last cells of a chunk.
     private static BlockBounds chunkRenderBounds() {
         float minX = 0, minY = 0, minZ = 0, maxX = 1, maxY = 1, maxZ = 1;
         for (BlockType block : BlockType.values()) {
@@ -100,6 +100,7 @@ public final class WorldRenderer implements AutoCloseable {
                 GameConfig.CHUNK_HEIGHT - 1 + maxY, GameConfig.CHUNK_SIZE - 1 + maxZ);
     }
 
+    // Draw a chunk only if its bounding box could overlap the camera's viewing volume.
     static boolean chunkVisible(FrustumIntersection frustum, int worldMinX, int worldMinZ) {
         BlockBounds bounds = CHUNK_RENDER_BOUNDS;
         return frustum.testAab(worldMinX + bounds.minX(), bounds.minY(), worldMinZ + bounds.minZ(),
@@ -112,15 +113,15 @@ public final class WorldRenderer implements AutoCloseable {
 
     private final ShaderProgram lineShader;
 
-    // Cache separate opaque and translucent meshes for each chunk.
+    // Cache an opaque GPU mesh and a list of translucent faces for each chunk in range.
     private final Map<ChunkPos, ChunkMeshes> chunkMeshes = new HashMap<>();
 
     private final List<ChunkMeshes> visibleMeshes = new ArrayList<>();
 
-    // Retain transparent faces only for cached chunks, bounded by the existing render radius.
-    // Rebuild one sorted GPU batch when the camera, visible geometry, or debris changes.
+    // Each translucent face uses two triangles with three vertices each.
     private static final int FLOATS_PER_FACE = 6 * ChunkMesher.STRIDE_FLOATS;
-    // Limit CPU staging storage kept between frames, never the geometry uploaded to the GPU.
+    // Keep the temporary Java array between frames only if it fits in 4 MiB.
+    // The GPU still receives the full mesh and can reuse it on later frames.
     private static final int MAX_CACHED_TRANSLUCENT_FLOATS = 4 * 1024 * 1024 / Float.BYTES;
     private final Mesh translucentMesh;
     private final List<TransparentFace> translucentFaces = new ArrayList<>();
@@ -137,7 +138,7 @@ public final class WorldRenderer implements AutoCloseable {
 
     private final Mesh selectionMesh;
 
-    // Batch block debris into one dynamic mesh rebuilt after particle updates.
+    // Group opaque debris in one mesh and sort translucent debris with water and glass.
     private final Mesh breakParticleMesh;
     private final List<BreakParticle> breakParticles = new ArrayList<>();
     private final Random particleRandom = new Random();
@@ -146,19 +147,19 @@ public final class WorldRenderer implements AutoCloseable {
     // Reuse one mesh for sun and moon, uploading each body's vertices before drawing it.
     private final Mesh skyBodyMesh;
 
-    // Rebuild clouds when the camera crosses a cell in drift-adjusted cloud coordinates.
+    // Reuse the cloud mesh as long as the camera stays in the same cell of the moving cloud grid.
     private final Mesh cloudMesh;
     private int cachedCloudCellX = Integer.MIN_VALUE;
     private int cachedCloudCellZ = Integer.MIN_VALUE;
     private float cloudDrift;
 
-    // Frustum culling affects drawing and build requests, but does not evict meshes still inside
-    // render distance.
+    // Use the camera's viewing volume (frustum) to limit drawing and new mesh requests.
+    // A job already in progress can still finish and upload its mesh after the player turns away.
+    // Keep nearby meshes cached so turning around does not force a rebuild.
     private final FrustumIntersection frustum = new FrustumIntersection();
     private final Matrix4f projViewMatrix = new Matrix4f();
 
-    // Workers build CPU vertex arrays; the context-owning thread processes at most 16 completed
-    // results per frame.
+    // Process at most 16 worker results per frame so uploads leave time for drawing.
     private static final int MAX_MESH_UPLOADS_PER_FRAME = 16;
     private final ExecutorService meshExecutor;
     private final int maxPendingMeshBuilds;
@@ -166,11 +167,11 @@ public final class WorldRenderer implements AutoCloseable {
     private final ConcurrentLinkedQueue<MeshBuildResult> completedMeshBuilds = new ConcurrentLinkedQueue<>();
     private final List<MeshBuildCandidate> meshBuildCandidates = new ArrayList<>();
 
-    // Return either CPU mesh data or the original worker failure for main-thread handling.
+    // A worker sends either the finished vertices or its original error back to the render thread.
     private record MeshBuildResult(ChunkPos pos, ChunkMesher.MeshData data, Throwable failure) {
     }
 
-    // Sort build candidates by distance so nearby chunks are submitted first.
+    // Store the squared distance to each chunk so nearby builds can start first.
     private record MeshBuildCandidate(Chunk chunk, ChunkPos pos, float distanceSq) {
     }
 
@@ -183,6 +184,8 @@ public final class WorldRenderer implements AutoCloseable {
     private int lastSelectionZ = Integer.MIN_VALUE;
     private BlockType lastSelectionType;
 
+    // Allocate GPU resources and set up a pool of one to three mesh workers.
+    // Cap pending jobs at twice the worker count to limit how many snapshots can be held in memory.
     public WorldRenderer() {
         int workers = Math.max(1, Math.min(3, Runtime.getRuntime().availableProcessors() - 2));
         maxPendingMeshBuilds = workers * 2;
@@ -204,18 +207,18 @@ public final class WorldRenderer implements AutoCloseable {
         }
     }
 
+    // Callers borrow this atlas and must leave it open for the renderer to close.
     public TextureAtlas atlas() {
         return atlas;
     }
 
-    // Advance cloud drift and debris lifetimes using simulation time.
+    // Move clouds and falling debris forward by the elapsed simulation time and remove expired particles.
     public void update(float deltaSeconds) {
         if (deltaSeconds <= 0.0f) {
             return;
         }
 
-        // Use accumulated simulation time for cloud drift so the day/night wrap does not reset
-        // cloud positions.
+        // Track drift separately so the end of a day does not reset the clouds.
         cloudDrift += CLOUD_DRIFT_SPEED * deltaSeconds;
 
         if (breakParticles.isEmpty()) {
@@ -241,8 +244,8 @@ public final class WorldRenderer implements AutoCloseable {
         breakParticleMeshDirty = true;
     }
 
-    // Freeze each particle's sky and block light from the brightest nearby samples when it is
-    // spawned.
+    // Scatter pieces of a broken block, removing the oldest debris if the particle limit is reached.
+    // Each piece keeps the sky and block light sampled when it appeared.
     public void spawnBlockBreakEffect(World world, BlockType block, int x, int y, int z) {
         if (block == BlockType.AIR) {
             return;
@@ -271,6 +274,7 @@ public final class WorldRenderer implements AutoCloseable {
             float vy = dy / length * burst + 1.05f + particleRandom.nextFloat() * 0.55f;
             float vz = dz / length * burst + (particleRandom.nextFloat() - 0.5f) * 0.55f;
 
+            // Give each piece a random patch from a face of the original block.
             Face face = FACES[particleRandom.nextInt(FACES.length)];
             int tile = block.tileForFace(face);
             float tileU0 = TextureAtlas.u0(tile);
@@ -296,6 +300,7 @@ public final class WorldRenderer implements AutoCloseable {
         breakParticleMeshDirty = true;
     }
 
+    // Use the brightest skylight at the broken block or any of its six neighbors.
     private int neighborMaxSkyLight(World world, int x, int y, int z) {
         int max = world.skyLightAt(x, y, z);
         max = Math.max(max, world.skyLightAt(x + 1, y, z));
@@ -307,6 +312,7 @@ public final class WorldRenderer implements AutoCloseable {
         return max;
     }
 
+    // Sample the same seven cells for light from blocks, independently of the skylight.
     private int neighborMaxBlockLight(World world, int x, int y, int z) {
         int max = world.blockLightAt(x, y, z);
         max = Math.max(max, world.blockLightAt(x + 1, y, z));
@@ -318,6 +324,8 @@ public final class WorldRenderer implements AutoCloseable {
         return max;
     }
 
+    // Prepare the camera and draw the sky, terrain, debris and translucent surfaces in layers.
+    // Draw the selection outline last so the player can see it over transparent blocks.
     public void render(World world, Camera camera, int width, int height, RaycastHit selection) {
         updateDayCycle(world.timeOfDay());
 
@@ -337,23 +345,25 @@ public final class WorldRenderer implements AutoCloseable {
         projViewMatrix.set(projection).mul(view);
         frustum.set(projViewMatrix);
 
-        // Draw sky bodies first without depth writes so terrain drawn afterward can cover them.
+        // Draw the sun and moon first without writing depth so terrain can cover them.
         renderSkyBodies(camera, world.timeOfDay());
         renderChunks(world, camera);
         renderBreakParticles(camera);
-        // All legal world geometry and its short-lived debris remain below the cloud plane.
-        // From below the plane clouds are behind the world; from above they are in front.
+        // The cloud layer sits above the terrain.
+        // From below, draw clouds before translucent surfaces so glass can tint the clouds.
+        // Reverse the order when looking down from above the layer.
         if (cloudsBehindWorld(camera.position().y)) renderClouds(world, camera);
         renderTranslucent(camera);
         if (!cloudsBehindWorld(camera.position().y)) renderClouds(world, camera);
         renderSelectionOutline(selection);
     }
 
+    // Use the sun's height to set the sky color and daylight, with a warm tint at dawn and dusk.
     private void updateDayCycle(float timeOfDay) {
         // Time zero is sunrise, one quarter is noon, and one half is sunset.
         float elevation = (float) Math.sin(timeOfDay * Math.PI * 2.0);
 
-        // Blend daylight near the horizon to create a short dawn/dusk transition.
+        // Ease the change in brightness as the sun crosses the horizon.
         float daylight = clamp((elevation + 0.15f) / 0.30f, 0.0f, 1.0f);
         dayLight = MOONLIGHT_FLOOR + (1.0f - MOONLIGHT_FLOOR) * daylight;
 
@@ -363,7 +373,7 @@ public final class WorldRenderer implements AutoCloseable {
         skyColor.lerp(SUNSET_SKY_COLOR, sunsetStrength * 0.45f);
     }
 
-    // Draw sky bodies without depth writes so later terrain can occlude them.
+    // Draw the sun and moon on opposite sides of the camera, allowing both to appear near the horizon.
     private void renderSkyBodies(Camera camera, float timeOfDay) {
         float angle = (float) (timeOfDay * Math.PI * 2.0);
         float sunX = (float) Math.cos(angle);
@@ -395,15 +405,14 @@ public final class WorldRenderer implements AutoCloseable {
         glDepthMask(false);
 
         if (sunVisible && moonVisible) {
-            // Use separate draws when both bodies are visible because their uniform colors differ.
+            // Draw the sun and moon separately because each uses a different color.
             float[] vertices = out.toArray();
             float[] sunVertices = new float[18];
             float[] moonVertices = new float[18];
             System.arraycopy(vertices, 0, sunVertices, 0, 18);
             System.arraycopy(vertices, 18, moonVertices, 0, 18);
 
-            // Draw each body immediately after uploading it; the next upload replaces this shared
-            // mesh.
+            // Draw each square before the next upload overwrites the shared mesh.
             skyBodyMesh.update(sunVertices);
             lineShader.setVec3("uColor", SUN_COLOR);
             lineShader.setFloat("uAlpha", 1.0f);
@@ -422,13 +431,14 @@ public final class WorldRenderer implements AutoCloseable {
         glDepthMask(true);
     }
 
+    // Place a square at a fixed distance from the camera so walking cannot bring the sun or moon closer.
     private void addSkyBodyQuad(FloatArrayBuilder out, Vector3f cameraPosition, float dirX, float dirY,
             float halfSize) {
         float centerX = cameraPosition.x + dirX * SKY_BODY_DISTANCE;
         float centerY = cameraPosition.y + dirY * SKY_BODY_DISTANCE;
         float centerZ = cameraPosition.z;
 
-        // Use the orbit tangent and Z axis to form a billboard perpendicular to the sun direction.
+        // Use the tangent to the orbit and the Z axis to make the square face the camera.
         float tangentX = dirY * halfSize;
         float tangentY = -dirX * halfSize;
 
@@ -453,8 +463,9 @@ public final class WorldRenderer implements AutoCloseable {
         out.add(ax, ay, az);
     }
 
+    // Move the cloud layer as one piece and rebuild it only when the camera enters a new cloud cell.
     private void renderClouds(World world, Camera camera) {
-        // Build clouds in drift-adjusted coordinates and apply the drift through the model matrix.
+        // Subtract the drift to locate the camera in the moving grid, then add it back when drawing.
         float cloudSpaceX = camera.position().x - cloudDrift;
         int cellX = (int) Math.floor(cloudSpaceX / CLOUD_CELL_SIZE);
         int cellZ = (int) Math.floor(camera.position().z / CLOUD_CELL_SIZE);
@@ -478,6 +489,7 @@ public final class WorldRenderer implements AutoCloseable {
         glDepthMask(true);
     }
 
+    // Build a flat square for each cloudy cell in the grid around the camera.
     private void rebuildCloudMesh(long seed, int centerCellX, int centerCellZ) {
         FloatArrayBuilder out = new FloatArrayBuilder(16384);
 
@@ -486,8 +498,7 @@ public final class WorldRenderer implements AutoCloseable {
                 int cellX = centerCellX + dx;
                 int cellZ = centerCellZ + dz;
 
-                // The noise threshold controls cloud coverage while preserving repeatable shapes
-                // for this seed.
+                // A higher noise threshold leaves more gaps in the cloud layer for the same seed.
                 if (Noise.fbm2(cellX * 0.17f, cellZ * 0.17f, 3, 2.0f, 0.5f, seed ^ 0x434C4F5544L) <= 0.12f) {
                     continue;
                 }
@@ -513,9 +524,8 @@ public final class WorldRenderer implements AutoCloseable {
         return Math.max(min, Math.min(max, value));
     }
 
-    // Build vertex data on workers and upload/draw it on the context-owning thread.
-    // New chunks wait for their first mesh; dirty chunks continue displaying their last uploaded
-    // mesh.
+    // Draw visible opaque chunks and request new geometry for missing or changed meshes.
+    // Keep showing the last uploaded mesh while a worker builds its replacement.
     private void renderChunks(World world, Camera camera) {
         Vector3f cameraPosition = camera.position();
 
@@ -545,8 +555,7 @@ public final class WorldRenderer implements AutoCloseable {
 
         for (int dz = -viewDistance; dz <= viewDistance; dz++) {
             for (int dx = -viewDistance; dx <= viewDistance; dx++) {
-                // Use a circular chunk radius to match loading and completed-result distance
-                // checks.
+                // Use the same radius for drawing chunks and accepting completed meshes.
                 if (dx * dx + dz * dz > maxDistSq) {
                     continue;
                 }
@@ -561,7 +570,7 @@ public final class WorldRenderer implements AutoCloseable {
 
                 ChunkPos key = chunk.pos();
                 ChunkMeshes meshes = chunkMeshes.get(key);
-                // Mark cached meshes before frustum culling. Turning around should not evict them.
+                // Mark nearby meshes before the visibility check so turning away keeps them cached.
                 if (meshes != null) meshes.inRange = true;
 
                 int worldMinX = chunkX * GameConfig.CHUNK_SIZE;
@@ -592,14 +601,12 @@ public final class WorldRenderer implements AutoCloseable {
         // Submit nearer chunks first.
         submitMeshBuilds(world);
 
-        // Release meshes outside the retained render radius; off-screen meshes inside the radius
-        // remain cached.
-        // World keeps the corresponding block data.
+        // Free meshes outside the render radius without removing block data from the world.
         pruneChunkMeshes();
     }
 
-    // Capture data and clear meshDirty before submitting work on the game thread.
-    // Later changes set meshDirty again, causing the stale result to be discarded and rebuilt.
+    // Capture each chunk on the game thread before sending its snapshot to a worker.
+    // Clear the dirty flag now so any later edit marks the result as outdated.
     private void submitMeshBuilds(World world) {
         if (meshBuildCandidates.isEmpty()) {
             return;
@@ -611,8 +618,8 @@ public final class WorldRenderer implements AutoCloseable {
             Chunk chunk = candidate.chunk();
             ChunkPos key = candidate.pos();
 
-            // Keep completed results counted as pending until the main thread consumes them.
-            // This limit bounds retained snapshots and CPU mesh results as well as queued jobs.
+            // Count finished jobs until the render thread collects them.
+            // This limits memory used by snapshots, queued jobs and completed vertex arrays.
             if (pendingMeshBuilds.size() >= maxPendingMeshBuilds) {
                 break;
             }
@@ -633,8 +640,7 @@ public final class WorldRenderer implements AutoCloseable {
         meshBuildCandidates.clear();
     }
 
-    // Consume completed results and upload accepted data only on the thread holding the OpenGL
-    // context.
+    // Check worker results on the OpenGL thread and upload only meshes that are still needed.
     private void drainCompletedMeshBuilds(World world, Vector3f cameraPosition) {
         int centerX = Math.floorDiv((int) Math.floor(cameraPosition.x), GameConfig.CHUNK_SIZE);
         int centerZ = Math.floorDiv((int) Math.floor(cameraPosition.z), GameConfig.CHUNK_SIZE);
@@ -650,9 +656,8 @@ public final class WorldRenderer implements AutoCloseable {
             Chunk chunk = world.getChunkIfLoaded(result.pos().x(), result.pos().z());
             long dx = (long) result.pos().x() - centerX;
             long dz = (long) result.pos().z() - centerZ;
-            // Discard results for changed, missing, or out-of-range chunks.
-            // A dirty flag or missing cached mesh triggers a future rebuild when the chunk is
-            // needed.
+            // Skip missing or distant chunks and snapshots invalidated by later block or light changes.
+            // Visible chunks with missing or outdated meshes can request another build.
             if (chunk == null || chunk.isMeshDirty()
                     || dx * dx + dz * dz > GameConfig.RENDER_DISTANCE_CHUNKS * GameConfig.RENDER_DISTANCE_CHUNKS) {
                 continue;
@@ -683,7 +688,7 @@ public final class WorldRenderer implements AutoCloseable {
         return dx * dx + dz * dz;
     }
 
-    // Consume the marks instead of rebuilding a second hash table of retained positions per frame.
+    // Free unmarked meshes and reset each retained mesh's flag for the next frame.
     private void pruneChunkMeshes() {
         Iterator<ChunkMeshes> iterator = chunkMeshes.values().iterator();
         while (iterator.hasNext()) {
@@ -699,6 +704,7 @@ public final class WorldRenderer implements AutoCloseable {
         }
     }
 
+    // Draw the outline of the targeted block and clear its cached position when the target disappears.
     private void renderSelectionOutline(RaycastHit hit) {
         if (hit == null) {
             lastSelectionX = Integer.MIN_VALUE;
@@ -707,8 +713,7 @@ public final class WorldRenderer implements AutoCloseable {
             return;
         }
 
-        // Rebuild when coordinates or block variant change, including door state changes at the
-        // same position.
+        // A door can change shape without moving, so check the block variant as well as its position.
         if (hit.x() != lastSelectionX || hit.y() != lastSelectionY || hit.z() != lastSelectionZ || hit.block() != lastSelectionType) {
             float[] vertices = buildSelectionOutline(hit);
             selectionMesh.update(vertices);
@@ -731,7 +736,7 @@ public final class WorldRenderer implements AutoCloseable {
         selectionMesh.draw();
     }
 
-    // Reuse the world shader so debris shares atlas textures, face shading, and fog.
+    // Draw opaque debris with the same textures, shading and fog as blocks.
     private void renderBreakParticles(Camera camera) {
         if (breakParticleMeshDirty) {
             updateBreakParticleMesh();
@@ -749,6 +754,7 @@ public final class WorldRenderer implements AutoCloseable {
         breakParticleMesh.draw();
     }
 
+    // Set the camera, lighting, fog and texture inputs shared by debris and translucent surfaces.
     private void useWorldShader(Camera camera) {
         worldShader.use();
         worldShader.setMat4("uProjection", projection);
@@ -762,6 +768,7 @@ public final class WorldRenderer implements AutoCloseable {
         atlas.bind(0);
     }
 
+    // Upload opaque particles together and save translucent faces for sorting with the rest of the world.
     private void updateBreakParticleMesh() {
         FloatArrayBuilder opaque = new FloatArrayBuilder(breakParticles.size() * 36 * ChunkMesher.STRIDE_FLOATS);
         FloatArrayBuilder translucent = new FloatArrayBuilder(1024);
@@ -774,10 +781,13 @@ public final class WorldRenderer implements AutoCloseable {
         transparencyDirty = true;
     }
 
+    // Draw clouds behind translucent surfaces when the camera is at or below cloud height.
     static boolean cloudsBehindWorld(float cameraY) {
         return cameraY <= CLOUD_Y;
     }
 
+    // Sort translucent block and particle faces from far to near so their colors blend in that order.
+    // Reuse the uploaded mesh until the camera, projection or geometry changes.
     private void renderTranslucent(Camera camera) {
         if (transparencyDirty || !projViewMatrix.equals(cachedTransparencyProjectionView)) {
             translucentFaces.clear();
@@ -787,7 +797,7 @@ public final class WorldRenderer implements AutoCloseable {
             collectTranslucentFaces(particleTranslucentFaces);
             translucentFaces.sort((a, b) -> Float.compare(b.depth, a.depth));
 
-            // Mesh.update uploads the entire array, so shrink it even when the last face disappears.
+            // Match the upload size exactly so removed faces cannot be drawn again.
             int length = Math.multiplyExact(translucentFaces.size(), FLOATS_PER_FACE);
             float[] vertices = translucentVertices;
             if (vertices == null || vertices.length != length) {
@@ -807,12 +817,13 @@ public final class WorldRenderer implements AutoCloseable {
         worldShader.setInt("uOpaquePass", 0);
         model.identity();
         worldShader.setMat4("uModel", model);
+        // Keep the depth test against solid blocks without letting translucent faces write new depths.
         glDepthMask(false);
         translucentMesh.draw();
         glDepthMask(true);
     }
 
-    // Preserve source order for equal depths without allocating an addAll copy per chunk.
+    // Measure each face's depth in the current view and keep the original order for ties.
     private void collectTranslucentFaces(List<TransparentFace> faces) {
         for (int i = 0; i < faces.size(); i++) {
             TransparentFace face = faces.get(i);
@@ -821,9 +832,10 @@ public final class WorldRenderer implements AutoCloseable {
         }
     }
 
+    // Move vertices into world coordinates in place so faces from different chunks can be sorted together.
     private static List<TransparentFace> transparentFaces(float[] vertices, int offsetX, int offsetZ) {
         if (vertices.length == 0) return List.of();
-        // Each mesher/particle face is a pair of triangles (six vertices, stride eight).
+        // Each face consists of two triangles with six vertices and eight floats per vertex.
         for (int i = 0; i < vertices.length; i += ChunkMesher.STRIDE_FLOATS) {
             vertices[i] += offsetX;
             vertices[i + 2] += offsetZ;
@@ -835,6 +847,7 @@ public final class WorldRenderer implements AutoCloseable {
         return faces;
     }
 
+    // A face references six vertices in a shared array and stores its center for depth sorting.
     private static final class TransparentFace {
         private final float[] vertices;
         private final int offset;
@@ -843,20 +856,23 @@ public final class WorldRenderer implements AutoCloseable {
         private final float centerZ;
         private float depth;
 
+        // Compute the midpoint between opposite corners once so moving the camera only changes the depth.
         private TransparentFace(float[] vertices, int offset) {
             this.vertices = vertices;
             this.offset = offset;
-            // Vertices zero and two are opposite corners in both mesh emitters.
+            // Both block and debris meshes put opposite corners at vertices zero and two.
             centerX = (vertices[offset] + vertices[offset + 16]) * 0.5f;
             centerY = (vertices[offset + 1] + vertices[offset + 17]) * 0.5f;
             centerZ = (vertices[offset + 2] + vertices[offset + 18]) * 0.5f;
         }
 
+        // Negate the center's Z coordinate in camera space so farther faces have larger depths.
         private void updateDepth(Matrix4f view) {
             depth = -(view.m02() * centerX + view.m12() * centerY + view.m22() * centerZ + view.m32());
         }
     }
 
+    // Center a cube on the particle's current position and build all six faces.
     private void addParticleCube(FloatArrayBuilder out, BreakParticle particle) {
         float half = particle.size * 0.5f;
         float minX = particle.x - half;
@@ -880,6 +896,7 @@ public final class WorldRenderer implements AutoCloseable {
                 particle);
     }
 
+    // Stretch the chosen texture patch across two triangles and shade them according to the face direction.
     private void addParticleFace(
             FloatArrayBuilder out,
             Face face,
@@ -897,11 +914,14 @@ public final class WorldRenderer implements AutoCloseable {
         putParticleVertex(out, ax, ay, az, particle.u0, particle.v1, shade, particle);
     }
 
+    // Match the world shader's order for position, texture coordinates, shading and both light levels.
     private void putParticleVertex(FloatArrayBuilder out, float x, float y, float z, float u, float v, float shade,
             BreakParticle particle) {
         out.add(x, y, z, u, v, shade, particle.skyLight, particle.blockLight);
     }
 
+    // Outline every box in the selected shape, including separate pieces such as steps.
+    // Extend the edges slightly beyond the surface so the block does not hide its own outline.
     private float[] buildSelectionOutline(RaycastHit hit) {
         FloatArrayBuilder out = new FloatArrayBuilder(1600 * hit.block().renderBoxes().length);
         for (BlockBounds bounds : hit.block().renderBoxes()) {
@@ -913,19 +933,19 @@ public final class WorldRenderer implements AutoCloseable {
             float maxZ = hit.z() + bounds.maxZ() + SELECTION_OUTLINE_PADDING;
             float half = SELECTION_OUTLINE_THICKNESS * 0.5f;
 
-            // Edges parallel to X.
+            // Add the four edges parallel to the X axis.
             addEdgeBox(out, minX - half, minY - half, minZ - half, maxX + half, minY + half, minZ + half);
             addEdgeBox(out, minX - half, minY - half, maxZ - half, maxX + half, minY + half, maxZ + half);
             addEdgeBox(out, minX - half, maxY - half, minZ - half, maxX + half, maxY + half, minZ + half);
             addEdgeBox(out, minX - half, maxY - half, maxZ - half, maxX + half, maxY + half, maxZ + half);
 
-            // Edges parallel to Y.
+            // Add the four edges parallel to the Y axis.
             addEdgeBox(out, minX - half, minY - half, minZ - half, minX + half, maxY + half, minZ + half);
             addEdgeBox(out, maxX - half, minY - half, minZ - half, maxX + half, maxY + half, minZ + half);
             addEdgeBox(out, minX - half, minY - half, maxZ - half, minX + half, maxY + half, maxZ + half);
             addEdgeBox(out, maxX - half, minY - half, maxZ - half, maxX + half, maxY + half, maxZ + half);
 
-            // Edges parallel to Z.
+            // Add the four edges parallel to the Z axis.
             addEdgeBox(out, minX - half, minY - half, minZ - half, minX + half, minY + half, maxZ + half);
             addEdgeBox(out, maxX - half, minY - half, minZ - half, maxX + half, minY + half, maxZ + half);
             addEdgeBox(out, minX - half, maxY - half, minZ - half, minX + half, maxY + half, maxZ + half);
@@ -935,7 +955,7 @@ public final class WorldRenderer implements AutoCloseable {
         return out.toArray();
     }
 
-    // Build the outline from thin boxes instead of relying on driver-specific line width.
+    // Give each edge six faces so its thickness is independent of the graphics driver's line limits.
     private void addEdgeBox(FloatArrayBuilder out, float minX, float minY, float minZ, float maxX, float maxY,
             float maxZ) {
         addQuad(out, maxX, minY, minZ, minX, minY, minZ, minX, maxY, minZ, maxX, maxY, minZ);
@@ -946,6 +966,7 @@ public final class WorldRenderer implements AutoCloseable {
         addQuad(out, minX, minY, minZ, minX, minY, maxZ, maxX, minY, maxZ, maxX, minY, minZ);
     }
 
+    // Split a four-corner face into two triangles sharing the diagonal from A to C.
     private void addQuad(FloatArrayBuilder out,
             float ax, float ay, float az,
             float bx, float by, float bz,
@@ -963,7 +984,7 @@ public final class WorldRenderer implements AutoCloseable {
         out.add(x, y, z);
     }
 
-    // Interrupt CPU mesh workers, then release GPU resources while the context is still current.
+    // Ask mesh workers to stop, then release GPU resources while the OpenGL context is still active.
     @Override
     public void close() {
         meshExecutor.shutdownNow();
@@ -985,6 +1006,7 @@ public final class WorldRenderer implements AutoCloseable {
         }
     }
 
+    // Track one piece of debris as it moves, keeping its original texture patch, lighting and lifetime.
     private static final class BreakParticle {
         private float x;
         private float y;
@@ -1003,6 +1025,7 @@ public final class WorldRenderer implements AutoCloseable {
         private final boolean translucent;
         private float life;
 
+        // Record the starting velocity and position together with the texture and light sampled at the break.
         private BreakParticle(float x, float y, float z, float velocityX, float velocityY, float velocityZ,
                 float size, float lifetime, float u0, float v0, float u1, float v1,
                 float skyLight, float blockLight, boolean translucent) {
@@ -1024,16 +1047,19 @@ public final class WorldRenderer implements AutoCloseable {
         }
     }
 
+    // Each chunk owns its opaque mesh but shares the final translucent mesh with other chunks.
     private static final class ChunkMeshes implements AutoCloseable {
         private final Mesh opaque;
         private List<TransparentFace> translucent;
         private boolean inRange;
 
+        // Pair the uploaded opaque mesh with the faces waiting for the shared translucent draw call.
         private ChunkMeshes(Mesh opaque, List<TransparentFace> translucent) {
             this.opaque = opaque;
             this.translucent = translucent;
         }
 
+        // Free only this chunk's GPU mesh because the renderer owns the shared translucent mesh.
         @Override
         public void close() {
             opaque.close();

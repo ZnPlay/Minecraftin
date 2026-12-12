@@ -11,9 +11,12 @@ import java.nio.file.Path;
 import static org.lwjgl.glfw.GLFW.*;
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check movement, collisions and how players return to a saved position.
 final class PlayerTest {
     @TempDir Path tempDir;
 
+    // Face negative Z and tilt the camera almost straight down.
+    // Pressing W and D together should move the player equally far along positive X and negative Z.
     @Test
     void lookingNearlyStraightDownPreservesDiagonalMovement() throws Exception {
         World world = new World(tempDir.resolve("world.dat"), 123);
@@ -29,6 +32,7 @@ final class PlayerTest {
         assertEquals(player.position().x - 8, 8 - player.position().z, 0.002f);
     }
 
+    // Start beside a slab with no floor so the player must keep falling on contact.
     @Test
     void fallingAgainstSlabDoesNotStepUpInMidair() throws Exception {
         World world = new World(tempDir.resolve("world.dat"), 123);
@@ -43,6 +47,7 @@ final class PlayerTest {
         assertTrue(player.position().x < 8.71f);
     }
 
+    // With solid ground underfoot, the player should step onto the slab while walking.
     @Test
     void supportedPlayerCanStillWalkOntoSlab() throws Exception {
         World world = new World(tempDir.resolve("world.dat"), 123);
@@ -61,6 +66,8 @@ final class PlayerTest {
         assertTrue(player.position().y >= 120.5f);
     }
 
+    // Save a spot with enough room to crouch but too little room to stand.
+    // The player should fit there even without Shift and stand again when the ceiling is gone.
     @Test
     void restoresSavedCrouchUnderCeilingWithAndWithoutShift() throws Exception {
         Path save = tempDir.resolve("crouch.dat");
@@ -102,6 +109,7 @@ final class PlayerTest {
         }
     }
 
+    // Ignore the Space tap before the reset and require two fresh taps to start flying.
     @Test
     void controlResetEndsOldSpaceGestureButPreservesFreshDoubleTap() throws Exception {
         World world = new World(tempDir.resolve("gesture.dat"), 123);
@@ -116,6 +124,7 @@ final class PlayerTest {
         assertTrue(player.isFlying());
     }
 
+    // If a solid block fills the saved position, the player must move above it and stand.
     @Test
     void restoreStillRecoversTrulyBlockedStandingPosition() {
         World world = new World(tempDir.resolve("blocked.dat"), 123);
@@ -126,6 +135,8 @@ final class PlayerTest {
         assertEquals(1.62f, player.eyeHeight());
     }
 
+    // Check both the normal setter and a direct edit to the position vector that bypasses it.
+    // The next update must reject the bad coordinates without hanging.
     @Test
     void rejectsExtremeFinitePositionsAndMutablePositionCorruptionPromptly() {
         Player player = new Player();
@@ -137,6 +148,7 @@ final class PlayerTest {
                         new World(tempDir.resolve("extreme.dat"), 123), 0.016f)));
     }
 
+    // Hold the outward movement key at each edge and check that the player stays on the boundary.
     @Test
     void movementCannotCrossAnyHorizontalWorldEdge() throws Exception {
         float min = com.minecraftin.clone.world.WorldBounds.MIN_PLAYER_XZ;

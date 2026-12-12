@@ -2,8 +2,9 @@ package com.minecraftin.clone.world;
 
 import com.minecraftin.clone.config.GameConfig;
 
-// One shared range for float physics, chunk arithmetic, lighting, water, and persisted data.
-// Within +/-8192 a float's spacing is at most 1/1024, below the collision epsilon (0.001).
+// Physics, lighting, water, and saves share these limits on world coordinates.
+// Within 8192 blocks of zero, adjacent float values differ by at most 1/1024 of a block.
+// This gap stays below the collision tolerance of 0.001 blocks.
 public final class WorldBounds {
     public static final int MIN_BLOCK = -8192;
     public static final int MAX_BLOCK = 8191;
@@ -24,6 +25,7 @@ public final class WorldBounds {
         return x >= MIN_BLOCK && x <= MAX_BLOCK && z >= MIN_BLOCK && z <= MAX_BLOCK;
     }
 
+    // A stored cell must also fit within the height of the chunk.
     public static boolean containsCell(int x, int y, int z) {
         return containsBlock(x, z) && y >= 0 && y < GameConfig.CHUNK_HEIGHT;
     }
@@ -32,12 +34,14 @@ public final class WorldBounds {
         return x >= MIN_CHUNK && x <= MAX_CHUNK && z >= MIN_CHUNK && z <= MAX_CHUNK;
     }
 
+    // Allow positions above and below the terrain, but reject nonfinite coordinates.
     public static boolean containsPosition(float x, float y, float z) {
         return Float.isFinite(x) && Float.isFinite(y) && Float.isFinite(z)
                 && x >= MIN_BLOCK && x < MAX_POSITION && z >= MIN_BLOCK && z < MAX_POSITION
                 && y >= MIN_Y && y <= MAX_Y;
     }
 
+    // Leave enough room around the player's feet for the full width and height of the body.
     public static boolean containsPlayerPosition(float x, float y, float z) {
         return containsPosition(x, y, z) && x >= MIN_PLAYER_XZ && x <= MAX_PLAYER_XZ
                 && z >= MIN_PLAYER_XZ && z <= MAX_PLAYER_XZ && y <= MAX_PLAYER_Y;

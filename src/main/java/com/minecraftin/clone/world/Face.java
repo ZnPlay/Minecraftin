@@ -1,7 +1,7 @@
 package com.minecraftin.clone.world;
 
-// Neighbor offsets use north = -Z, east = +X, and up = +Y.
-// Face shade is baked into vertices; shaders do not calculate lighting from face normals.
+// Each face points to a neighbor, with north along -Z, east along +X, and up along +Y.
+// The mesh stores each face's brightness so the shader can use it directly.
 public enum Face {
 
     NORTH(0, 0, -1, 0.80f),
@@ -24,6 +24,7 @@ public enum Face {
 
     private final float light;
 
+    // Use the offset to find the adjacent block and the light factor to shade faces by direction.
     Face(int dx, int dy, int dz, float light) {
         this.dx = dx;
         this.dy = dy;

@@ -11,44 +11,45 @@ import org.joml.Vector3f;
 
 import static org.lwjgl.glfw.GLFW.*;
 
-// Keep position at the center of the player's feet; eye height is applied only to the camera.
+// Move the player through the world and check the body against nearby blocks.
+// The position marks the center of the feet, with eye height measured upward from there.
 public final class Player {
-    // Split movement into small collision probes to reduce tunneling at high speed.
+    // Check for collisions at short intervals so fast movement is less likely to skip through thin blocks.
     private static final float COLLISION_STEP = 0.04f;
 
-    // Exclude exact cell boundaries from candidate sampling to avoid floating-point edge artifacts.
+    // Sample just inside the body so rounding at a shared edge does not select an extra cell.
     private static final float EPSILON = 0.001f;
 
-    // Maximum automatic step height, allowing slabs and stairs to be climbed without jumping.
+    // The player can step over obstacles up to this height in blocks without jumping.
     private static final float STEP_HEIGHT = 0.58f;
 
-    // Probe the upward path in increments so stepping is blocked by overhead geometry.
+    // Test several heights on the way up so a ceiling can stop a step.
     private static final int STEP_ATTEMPTS = 8;
 
-    // Ladders have no collision boxes; use a wider contact region to enter climbing mode.
+    // Ladders have no solid collision box, so give the player extra room to grab their edges.
     private static final float LADDER_TOUCH_MARGIN = 0.20f;
     private static final float LADDER_CLIMB_SPEED = 2.35f;
 
-    // Crouching immediately reduces body height and horizontal target speed; the camera height
-    // eases separately.
+    // Crouching shortens the body immediately and slows walking.
+    // The camera lowers gradually so the view stays smooth.
     private static final float CROUCH_HEIGHT = 1.45f;
     private static final float CROUCH_EYE_HEIGHT = 1.25f;
     private static final float CROUCH_SPEED_MULTIPLIER = 0.3f;
 
-    // Camera height transition speed in blocks per second.
+    // Eye height moves toward its new level at this many blocks per second.
     private static final float EYE_HEIGHT_TRANSITION_SPEED = 3.0f;
 
-    // Decay the visual step offset in blocks per second without changing the collision position.
+    // Let the camera catch up after a step at this speed in blocks per second.
     private static final float STEP_SMOOTHING_SPEED = 6.0f;
 
-    // Swimming uses separate movement and vertical drag; idle swimmers slowly sink.
+    // Swimming has its own acceleration and drag, and an idle swimmer slowly sinks.
     private static final float WATER_SWIM_SPEED = 2.45f;
     private static final float WATER_VERTICAL_SPEED = 2.8f;
     private static final float WATER_SINK_SPEED = -0.55f;
     private static final float WATER_ACCEL = 12.0f;
     private static final float WATER_DRAG = 8.0f;
 
-    // Maximum interval between Space presses to toggle flight.
+    // Two Space presses within this many seconds toggle creative flight.
     private static final float DOUBLE_TAP_SECONDS = 0.28f;
 
     private final Vector3f position = new Vector3f();
@@ -72,11 +73,12 @@ public final class Player {
 
     private float currentEyeHeight = GameConfig.PLAYER_EYE_HEIGHT;
 
-    // A negative camera offset smooths an immediate upward step of the collision body.
+    // A temporary downward offset keeps the camera from jumping when the body steps up.
     private float stepSmoothingOffset;
 
     private float timeSinceLastSpaceTap = Float.POSITIVE_INFINITY;
 
+    // This vector is the live position, so editing it bypasses the checks in setPosition().
     public Vector3f position() {
         return position;
     }
@@ -93,7 +95,6 @@ public final class Player {
         return currentEyeHeight;
     }
 
-    // Game adds this nonpositive offset to eye height to smooth steps without affecting collisions.
     public float stepSmoothingOffset() {
         return stepSmoothingOffset;
     }
@@ -102,7 +103,7 @@ public final class Player {
         return (float) Math.sqrt(velocity.x * velocity.x + velocity.z * velocity.z);
     }
 
-    // Teleport the feet position and reset velocity, flight, crouching, and camera smoothing.
+    // Move the player's feet to a valid position and reset movement, posture and camera smoothing.
     public void setPosition(float x, float y, float z) {
         WorldBounds.requirePlayerPosition(x, y, z);
         position.set(x, y, z);
@@ -115,7 +116,8 @@ public final class Player {
         timeSinceLastSpaceTap = Float.POSITIVE_INFINITY;
     }
 
-    // Restore a valid low-ceiling position before ordinary overlap recovery can move the body.
+    // Restore a crouch if the saved position has room to crouch but too little space to stand.
+    // This keeps overlap recovery from pushing the player out of a low passage.
     public void restorePosition(World world, float x, float y, float z) {
         setPosition(x, y, z);
         if (collidesWithHeight(world, x, y, z, GameConfig.PLAYER_HEIGHT)
@@ -126,15 +128,15 @@ public final class Player {
         resolveIntersections(world);
     }
 
-    // A gesture belongs to one continuous period of gameplay control.
+    // Forget the first Space press so a menu or loss of focus breaks a double tap.
     public void resetControlSequence() {
         timeSinceLastSpaceTap = Float.POSITIVE_INFINITY;
     }
 
-    // Game preloads nearby chunks before movement; collision reads can otherwise generate missing
-    // chunks.
+    // Update the player's motion and camera height for up to 50 milliseconds of game time.
+    // The game loads nearby chunks first because collision checks can generate missing ones.
     public void update(InputState input, Camera camera, World world, float deltaSeconds) {
-        // position() is mutable; validate again before any integer conversion or collision loop.
+        // Callers can change the position vector directly, so check it before looking up any blocks.
         WorldBounds.requirePlayerPosition(position.x, position.y, position.z);
         if (!Float.isFinite(deltaSeconds) || deltaSeconds < 0) {
             throw new IllegalArgumentException("Invalid player timestep: " + deltaSeconds);
@@ -168,8 +170,7 @@ public final class Player {
             }
         }
 
-        // Flight uses the full camera direction; ordinary movement uses a normalized horizontal
-        // direction.
+        // Flight follows the camera tilt while walking stays level.
         if (creativeMode && flying) {
             updateCrouchState(input, world, false);
             updateCreative(input, camera, world, deltaSeconds);
@@ -179,8 +180,8 @@ public final class Player {
         updateGrounded(input, camera, world, deltaSeconds, spacePressed);
     }
 
-    // Try upward offsets up to three blocks to escape an overlap.
-    // Leave the position unchanged if no tested offset is clear.
+    // Try moving the player up to three blocks higher to clear an overlap.
+    // Leave the position unchanged if every height tested is blocked.
     private void resolveIntersections(World world) {
         if (!collides(world, position.x, position.y, position.z)) {
             return;
@@ -200,6 +201,7 @@ public final class Player {
         }
     }
 
+    // Combine forward, sideways and vertical input before applying acceleration and checking collisions.
     private void updateCreative(InputState input, Camera camera, World world, float deltaSeconds) {
         Vector3f wish = tmpWish.zero();
         Vector3f forward = camera.forward(tmpForward);
@@ -243,7 +245,7 @@ public final class Player {
         velocity.y = approach(velocity.y, wish.y, accel * deltaSeconds);
         velocity.z = approach(velocity.z, wish.z, accel * deltaSeconds);
 
-        // Resolve one axis at a time so a blocked axis does not prevent sliding along the others.
+        // Move one axis at a time so the player can slide along a wall instead of stopping completely.
         moveOnAxis(world, velocity.x * deltaSeconds, 0.0f, 0.0f);
         moveOnAxis(world, 0.0f, velocity.y * deltaSeconds, 0.0f);
         moveOnAxis(world, 0.0f, 0.0f, velocity.z * deltaSeconds);
@@ -251,14 +253,14 @@ public final class Player {
         onGround = false;
     }
 
+    // Handle movement outside flight, giving ladder contact priority over swimming and ordinary gravity.
     private void updateGrounded(InputState input, Camera camera, World world, float deltaSeconds,
             boolean spacePressed) {
         Vector3f wish = tmpWish.zero();
 
         Vector3f forward = camera.forward(tmpForward);
         forward.y = 0.0f;
-        // Camera pitch stays below vertical, so normalize the horizontal projection even when it is
-        // very small.
+        // Keep forward speed steady even when the camera points almost straight up or down.
         forward.normalize();
 
         Vector3f right = camera.right(tmpRight);
@@ -284,7 +286,7 @@ public final class Player {
             wish.sub(right);
         }
 
-        // Choose the walking or swimming speed, then apply crouch or forward-sprint modifiers.
+        // Crouching slows movement outside water and takes priority over sprinting.
         float targetSpeed = inWater ? WATER_SWIM_SPEED : GameConfig.WALK_SPEED;
         if (!inWater && crouching) {
             targetSpeed *= CROUCH_SPEED_MULTIPLIER;
@@ -295,7 +297,7 @@ public final class Player {
         if (wish.lengthSquared() > 0.0001f) {
             wish.normalize(targetSpeed);
 
-            // Use separate acceleration for water, supported movement, and airborne movement.
+            // Allow faster changes of direction on the ground than in water or in the air.
             float accel = inWater ? WATER_ACCEL : (onGround ? 34.0f : 10.0f);
             velocity.x = approach(velocity.x, wish.x, accel * deltaSeconds);
             velocity.z = approach(velocity.z, wish.z, accel * deltaSeconds);
@@ -304,16 +306,14 @@ public final class Player {
             velocity.x = approach(velocity.x, 0.0f, drag);
             velocity.z = approach(velocity.z, 0.0f, drag);
         } else if (onGround) {
-            // Apply ground friction only when movement input is released; airborne motion retains
-            // momentum.
+            // With no horizontal input, ground friction slows the player while airborne motion continues.
             float friction = 20.0f * deltaSeconds;
             velocity.x = approach(velocity.x, 0.0f, friction);
             velocity.z = approach(velocity.z, 0.0f, friction);
         }
 
         if (touchingLadder) {
-            // Use ladder contact instead of solid collision, with W/Space to climb and S/Shift to
-            // descend.
+            // Climb with W or Space and descend with S or Left Shift.
             float climbInput = 0.0f;
             if (input.isKeyDown(GLFW_KEY_W) || input.isKeyDown(GLFW_KEY_SPACE)) {
                 climbInput += 1.0f;
@@ -350,8 +350,7 @@ public final class Player {
         // Resolve axes separately so blocked motion can slide along nearby surfaces.
         moveOnAxis(world, velocity.x * deltaSeconds, 0.0f, 0.0f);
 
-        // Clear the previous ground state before vertical movement; a downward collision restores
-        // it.
+        // Clear the previous ground state before checking whether the player lands this frame.
         onGround = false;
 
         moveOnAxis(world, 0.0f, velocity.y * deltaSeconds, 0.0f);
@@ -365,6 +364,7 @@ public final class Player {
         }
     }
 
+    // Check whether placing or turning this block would put any of its solid parts inside the player.
     public boolean intersectsBlock(int x, int y, int z, BlockType type) {
         float half = GameConfig.PLAYER_WIDTH * 0.5f;
         float minX = position.x - half;
@@ -382,8 +382,7 @@ public final class Player {
         return false;
     }
 
-    // Expand the player's horizontal bounds when testing ladder render boxes to make edge contact
-    // usable.
+    // Test the visible ladder shape against a slightly wider body so its edges are easy to grab.
     private boolean isTouchingLadder(World world) {
         float half = GameConfig.PLAYER_WIDTH * 0.5f;
         float minX = position.x - half - LADDER_TOUCH_MARGIN;
@@ -421,10 +420,8 @@ public final class Player {
         return false;
     }
 
-    // New crouch input is allowed in ordinary movement, including midair, but not on ladders or in
-    // water.
-    // Keep an existing crouch until standing height fits, even when crouch input is no longer
-    // allowed.
+    // A crouch can start on the ground or in midair unless the player is flying, climbing or swimming.
+    // Keep the body short until there is room to stand, even after the key is released.
     private void updateCrouchState(InputState input, World world, boolean canCrouch) {
         if (canCrouch && input.isKeyDown(GLFW_KEY_LEFT_SHIFT)) {
             crouching = true;
@@ -436,8 +433,8 @@ public final class Player {
         }
     }
 
-    // Swimming uses vertical input and drag instead of jumping and normal gravity.
-    // With no net vertical input, approach a slow sinking speed.
+    // Use Space to rise and Left Shift to dive while swimming.
+    // With neither key or both keys down, ease into a slow descent.
     private void updateSwimming(InputState input, World world, float deltaSeconds) {
         float verticalInput = 0.0f;
         if (input.isKeyDown(GLFW_KEY_SPACE)) {
@@ -456,8 +453,8 @@ public final class Player {
         moveOnAxis(world, 0.0f, 0.0f, velocity.z * deltaSeconds);
     }
 
-    // Detect water by occupied cells overlapping the body, with the foot sample raised slightly.
-    // This does not test a separate liquid surface height.
+    // Look for a water block overlapping the body, starting just above the feet.
+    // Water sources and flows of every strength count as full cells when checking for swimming.
     private boolean isInWater(World world) {
         float half = GameConfig.PLAYER_WIDTH * 0.5f;
         float minWorldX = position.x - half + EPSILON;
@@ -487,7 +484,8 @@ public final class Player {
         return false;
     }
 
-    // Move along one axis only; callers must not pass multiple nonzero components.
+    // Pass movement along just one axis so a collision stops only that part of the motion.
+    // Check each short step before changing the player's position.
     private void moveOnAxis(World world, float dx, float dy, float dz) {
         float distance = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
 
@@ -510,8 +508,7 @@ public final class Player {
                 continue;
             }
 
-            // Try stepping after a horizontal collision; flight skips this path and tryStepUp
-            // checks support.
+            // Outside flight, try stepping over an obstacle if there is support below.
             if (!flying && dy == 0.0f && tryStepUp(world, targetX, targetZ)) {
                 continue;
             }
@@ -533,8 +530,8 @@ public final class Player {
         }
     }
 
-    // Step only when not rising and a downward probe finds support.
-    // Test upward clearance before moving sideways so the player cannot step upward in midair.
+    // Try a step only when the player has support below and is not moving upward.
+    // Check the space overhead before trying to move sideways at each new height.
     private boolean tryStepUp(World world, float targetX, float targetZ) {
         if (velocity.y > 0.0f || !collides(world, position.x, position.y - COLLISION_STEP, position.z)) {
             return false;
@@ -545,8 +542,7 @@ public final class Player {
                 return false;
             }
             if (!collides(world, targetX, candidateY, targetZ)) {
-                // Move the body immediately but retain a negative camera offset for a smooth visual
-                // rise.
+                // Move the body now and let the camera rise gradually.
                 stepSmoothingOffset = Math.max(-1.0f, stepSmoothingOffset - (candidateY - position.y));
                 position.set(targetX, candidateY, targetZ);
                 onGround = false;
@@ -560,7 +556,8 @@ public final class Player {
         return collidesWithHeight(world, x, y, z, playerHeight());
     }
 
-    // Use the requested height for both normal collisions and standing-up clearance checks.
+    // Test whether the player's body fits at a given height, treating the world boundary as solid.
+    // Use standing height here to check clearance before leaving a crouch.
     private boolean collidesWithHeight(World world, float x, float y, float z, float height) {
         if (!WorldBounds.containsPlayerPosition(x, y, z)) return true;
         float half = GameConfig.PLAYER_WIDTH * 0.5f;
@@ -571,8 +568,7 @@ public final class Player {
         float maxWorldY = y + height;
         float maxWorldZ = z + half;
 
-        // Use a small inward offset when selecting candidate cells so touching a cell edge is not
-        // treated as entering it.
+        // Sample just inside the body so touching a cell edge alone does not count as entering it.
         int minX = fastFloor(minWorldX + EPSILON);
         int maxX = fastFloor(maxWorldX - EPSILON);
         // Include the cell below the feet because fence posts extend above their own cell.
@@ -581,8 +577,7 @@ public final class Player {
         int minZ = fastFloor(minWorldZ + EPSILON);
         int maxZ = fastFloor(maxWorldZ - EPSILON);
 
-        // Candidate cells only narrow the search; collision requires overlap with an actual block
-        // collision box.
+        // Check each solid part separately because a block can occupy only part of its cell.
         for (int by = minY; by <= maxY; by++) {
             for (int bz = minZ; bz <= maxZ; bz++) {
                 for (int bx = minX; bx <= maxX; bx++) {
@@ -606,6 +601,7 @@ public final class Player {
         return crouching ? CROUCH_HEIGHT : GameConfig.PLAYER_HEIGHT;
     }
 
+    // Limit each change so velocity or camera height reaches its target without overshooting.
     private float approach(float current, float target, float delta) {
         if (current < target) {
             return Math.min(current + delta, target);
@@ -613,7 +609,7 @@ public final class Player {
         return Math.max(current - delta, target);
     }
 
-    // Correct integer truncation for negative coordinates to match mathematical floor.
+    // Round down so a position just west of X = 0 belongs to block -1.
     private int fastFloor(float value) {
         int i = (int) value;
         return value < i ? i - 1 : i;

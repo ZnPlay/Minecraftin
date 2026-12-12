@@ -19,8 +19,9 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check save file compatibility and guard against losing data when a read or write fails.
 final class WorldPersistenceTest {
-    // Versions 1–4 encode a fixed number of 16-bit IDs per chunk.
+    // Save versions 1 through 4 store one 16-bit block ID for each cell in a fixed-size chunk.
     private static final int SAVED_BLOCK_COUNT = 16 * 128 * 16;
 
     @TempDir
@@ -28,17 +29,21 @@ final class WorldPersistenceTest {
 
     private final List<World> sessions = new ArrayList<>();
 
+    // Track each world as soon as it is created so cleanup can close even a partly loaded session.
     private World world(Path file, long seed) {
         World world = new World(file, seed);
         sessions.add(world);
         return world;
     }
 
+    // Close all tracked worlds to release any save file locks after each test.
     @AfterEach
     void closeSessions() {
         sessions.forEach(World::close);
     }
 
+    // Reopen the file with a different seed to check that the saved seed wins.
+    // Check the edited block, respawn position and clock after loading.
     @Test
     void roundTripPreservesBlocksSeedPositionAndTime() {
         Path file = tempDir.resolve("world.dat");
@@ -62,6 +67,7 @@ final class WorldPersistenceTest {
         assertFalse(loaded.hasPendingSave());
     }
 
+    // Mark both ends of two chunks with different blocks to catch misplaced IDs in a version 4 save.
     @Test
     void multipleChunksKeepVersionFourShortOrderAndRecordBoundaries() throws Exception {
         Path file = tempDir.resolve("world.dat");
@@ -75,7 +81,7 @@ final class WorldPersistenceTest {
         east.set(15, 127, 15, BlockType.BLUE_WOOL);
         original.save();
 
-        // Read the wire format independently so matching mistakes in save and load cannot cancel.
+        // Read the bytes directly so matching mistakes in the writer and reader cannot hide each other.
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file)))) {
             assertEquals(0x4D434C4E, in.readInt());
             assertEquals(4, in.readInt());
@@ -102,6 +108,8 @@ final class WorldPersistenceTest {
         assertArrayEquals(east.rawBlocks(), loaded.getChunkIfLoaded(1, 0).rawBlocks());
     }
 
+    // Damage only the last block ID by omitting one byte or using an unknown value.
+    // The loader must reject the whole file without keeping the first chunk or changing the file.
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void rejectsTruncatedOrUnknownLastIdWithoutApplyingEarlierChunks(boolean truncate) throws Exception {
@@ -130,6 +138,7 @@ final class WorldPersistenceTest {
         assertArrayEquals(before, Files.readAllBytes(file));
     }
 
+    // A file too short to contain a header must stay untouched when loading fails.
     @Test
     void corruptExistingSaveIsRejectedWithoutReplacingIt() throws Exception {
         Path file = tempDir.resolve("world.dat");
@@ -141,6 +150,7 @@ final class WorldPersistenceTest {
         assertEquals(0, world.chunkCount());
     }
 
+    // Write a valid version 1 header followed by an impossible chunk count.
     @Test
     void negativeChunkCountIsRejected() throws Exception {
         Path file = tempDir.resolve("world.dat");
@@ -153,6 +163,7 @@ final class WorldPersistenceTest {
         assertThrows(IllegalStateException.class, () -> world(file, 123).initialize());
     }
 
+    // Check both directions of the mapping between block names and IDs recorded for version 3.
     @ParameterizedTest
     @CsvFileSource(resources = "/save-v3-block-ids.csv", numLinesToSkip = 1)
     void preservesHistoricalBlockIds(short savedId, BlockType expectedBlock) {
@@ -163,6 +174,7 @@ final class WorldPersistenceTest {
         assertEquals(expectedBlock, chunk.get(0, 0, 0));
     }
 
+    // Store each current block type in a chunk and check that the same type comes back.
     @Test
     void everyBlockRoundTripsThroughPersistedStorage() {
         Chunk chunk = new Chunk(0, 0);
@@ -172,6 +184,8 @@ final class WorldPersistenceTest {
         }
     }
 
+    // Check the seed, time of day and whether each legacy save supplies a respawn point.
+    // Torch light and water flow must also work after loading.
     @ParameterizedTest
     @ValueSource(ints = {1, 2, 3})
     void readsLegacySaveVersions(int version) throws Exception {
@@ -180,8 +194,7 @@ final class WorldPersistenceTest {
         chunk.setRaw(15, 120, 8, (short) BlockType.TORCH.id());
         chunk.setRaw(8, 120, 8, (short) BlockType.WATER.id());
         chunk.setRaw(8, 119, 8, (short) BlockType.STONE.id());
-        // Write legacy bytes directly so the current serializer cannot hide compatibility
-        // regressions in the loader.
+        // Write the older formats by hand so this test does not depend on the current save code.
         try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(file))) {
             out.writeInt(0x4D434C4E);
             out.writeInt(version);
@@ -210,14 +223,15 @@ final class WorldPersistenceTest {
         assertEquals(7, loaded.getBlock(-7, 120, 8).waterStrength());
     }
 
+    // After a failed write, edits must stay pending and existing data must survive.
+    // Check that the save attempt leaves no temporary files behind.
     @Test
     void failedSaveKeepsChangesPendingAndCleansTemporaryFiles() throws Exception {
         Path file = tempDir.resolve("world.dat");
         World world = world(file, 123);
         world.initialize();
         world.setBlock(8, 120, 8, BlockType.GLASS);
-        // Use a nonempty directory as the target to force replacement failure without relying on
-        // platform permission rules.
+        // A nonempty directory blocks file replacement without relying on system permission settings.
         Files.createDirectory(file);
         Files.writeString(file.resolve("keep.txt"), "existing data");
         assertThrows(IllegalStateException.class, world::save);

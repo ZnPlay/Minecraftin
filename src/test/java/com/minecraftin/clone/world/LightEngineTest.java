@@ -12,8 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
-// Most cases isolate lighting above generated terrain; the depth test still searches this fixed
-// seed for natural water.
+// These tests check how sunlight and light from blocks spread after edits and reloads.
+// The water depth test looks for naturally generated water in a world with a fixed seed.
 final class LightEngineTest {
 
     @TempDir
@@ -25,11 +25,13 @@ final class LightEngineTest {
     private int z;
     private int airY;
 
+    // Release the save file lock even if an assertion fails.
     @AfterEach
     void closeSession() {
         if (world != null) world.close();
     }
 
+    // Set the reference height for light readings two blocks above a raised stone platform.
     @BeforeEach
     void setUp() {
         world = new World(tempDir.resolve("world.dat"), 20260219L);
@@ -59,33 +61,33 @@ final class LightEngineTest {
         return platformY;
     }
 
+    // Direct sunlight should stay at its maximum level at both sampling heights.
     @Test
     void openSkyHasFullSkyLight() {
         assertEquals(15, world.skyLightAt(x, airY, z), "平台上方的空氣應有滿級天空光");
         assertEquals(15, world.skyLightAt(x, airY + 4, z), "更高的空氣也應有滿級天空光");
     }
 
+    // The platform blocks direct sunlight but weaker light may still reach the center from the sides.
     @Test
     void platformCastsShadowBelow() {
-        // The platform blocks direct sky light below it; weaker light can still propagate around
-        // its edges.
         int belowY = airY - 3;
         assertTrue(world.skyLightAt(x, belowY, z) < 15, "平台正下方的天空光應被遮蔽");
     }
 
+    // Light entering from the side loses one level until the blocking stone is removed.
     @Test
     void opaqueBlockCastsShadowAndLateralLightLeaksIn() {
         int y = airY + 2;
         world.setBlock(x, y, z, BlockType.STONE);
 
-        // Blocking direct sky light leaves level 14 from neighboring exposed air.
         assertEquals(14, world.skyLightAt(x, y - 1, z), "遮蔽下方應靠側向繞射取得 14 級光");
 
-        // Removing the blocker should restore full-strength direct sky light.
         world.setBlock(x, y, z, BlockType.AIR);
         assertEquals(15, world.skyLightAt(x, y - 1, z), "移除遮蔽後天空光應恢復 15");
     }
 
+    // Torch light should drop one level per block and disappear when the torch is removed.
     @Test
     void torchEmitsAndAttenuatesPerBlock() {
         world.setBlock(x, airY, z, BlockType.TORCH);
@@ -99,9 +101,9 @@ final class LightEngineTest {
         assertEquals(0, world.blockLightAt(x + 3, airY, z), "周圍的方塊光也應一併移除");
     }
 
+    // Place a torch at the west edge of chunk (1, 0) and check the light inside chunk (0, 0).
     @Test
     void torchLightCrossesChunkBorder() {
-        // Place the source at the west edge of chunk (1, 0) and verify light reaches chunk (0, 0).
         int borderX = GameConfig.CHUNK_SIZE;
         int borderZ = 8;
         int y = buildPlatform(borderX, borderZ) + 2;
@@ -113,12 +115,14 @@ final class LightEngineTest {
                 "更深入鄰近 Chunk 的格子也應收到衰減後的光");
     }
 
+    // Glowstone emits the maximum level of 15, one above a torch.
     @Test
     void glowstoneIsBrighterThanTorch() {
         world.setBlock(x, airY, z, BlockType.GLOWSTONE);
         assertEquals(15, world.blockLightAt(x, airY, z), "螢石所在格的方塊光應為 15");
     }
 
+    // After the glowstone is gone, the torch should light both its own cell and the empty one beside it.
     @Test
     void removingStrongerLightPreservesNearbyTorch() {
         world.setBlock(x, airY, z, BlockType.GLOWSTONE);
@@ -128,6 +132,7 @@ final class LightEngineTest {
         assertEquals(13, world.blockLightAt(x, airY, z));
     }
 
+    // Removing a block at the height limit must let sunlight reach both the top cell and the one below.
     @Test
     void removingTopLayerBlockRestoresDirectSunlight() {
         int top = GameConfig.CHUNK_HEIGHT - 1;
@@ -137,6 +142,7 @@ final class LightEngineTest {
         assertEquals(15, world.skyLightAt(x, top - 1, z));
     }
 
+    // Compare sky light in and below two water blocks before and after rebuilding the chunk's lighting.
     @Test
     void rebuildingWaterLightingMatchesIncrementalUpdates() {
         int top = GameConfig.CHUNK_HEIGHT - 1;
@@ -152,13 +158,14 @@ final class LightEngineTest {
         }
     }
 
+    // Check light from all four neighbors after rebuilding the center chunk and after reopening the world.
     @Test
     void skylightAndTorchesEnterAllFourBordersOnLoadAndReload() {
         Chunk center = world.getChunkIfLoaded(0, 0);
         int top = GameConfig.CHUNK_HEIGHT - 1;
         int last = GameConfig.CHUNK_SIZE - 1;
-        // One layer of leaves gives 14 at the top and 13 below. Across a border, full
-        // sunlight can brighten the second layer by exactly one level.
+        // Leaves reduce sunlight to 14 at the top and 13 just below it.
+        // Direct sunlight from a neighboring chunk should raise that lower reading to 14 at the border.
         for (int i = 0; i <= last; i++) {
             for (int j = 0; j <= last; j++) {
                 center.set(i, top, j, BlockType.LEAVES);
@@ -191,6 +198,8 @@ final class LightEngineTest {
         }
     }
 
+    // Place torches and glowstone across chunk corners so their light overlaps.
+    // Record a grid of light levels and compare it with the reloaded world.
     @Test
     void reloadSpreadsOverlappingEmittersAcrossChunkEdges() {
         int y = GameConfig.CHUNK_HEIGHT - 2;
@@ -217,6 +226,7 @@ final class LightEngineTest {
         }
     }
 
+    // Leave a single opening in a stone roof and check that sunlight weakens as it travels sideways.
     @Test
     void skylightSpreadsFromInteriorShaftThroughShadowOnRebuild() {
         Chunk center = world.getChunkIfLoaded(0, 0);
@@ -234,6 +244,7 @@ final class LightEngineTest {
         assertEquals(12, world.skyLightAt(10, top - 1, 9));
     }
 
+    // A corner edit should mark the diagonal chunk for a new mesh because its shading samples that corner.
     @Test
     void opaqueCornerChangeInvalidatesDiagonalMesh() {
         Chunk diagonal = world.getOrCreateChunk(1, 1);
@@ -242,9 +253,10 @@ final class LightEngineTest {
         assertTrue(diagonal.isMeshDirty(), "角落 AO 取樣也會影響對角 Chunk");
     }
 
+    // Find natural water where both the surface and a spot three blocks below it can be sampled.
+    // The deeper spot should receive less sunlight.
     @Test
     void waterAttenuatesSkyLightWithDepth() {
-        // Find natural water deep enough to compare surface and underwater sky light.
         for (int sx = 0; sx < 256; sx += 4) {
             for (int sz = 0; sz < 256; sz += 4) {
                 int sea = world.seaLevel();

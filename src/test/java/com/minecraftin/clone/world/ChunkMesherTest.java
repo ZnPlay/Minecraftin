@@ -7,9 +7,12 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check how chunks store light and how a frozen copy of the blocks becomes a mesh.
 final class ChunkMesherTest {
     @TempDir Path tempDir;
 
+    // Try all pairs of light levels because sky light and block light share one byte.
+    // Changing one value must leave the other intact, and writing the same value must report no change.
     @Test
     void packedLightPreservesBothChannelsAndReportsOnlyChanges() {
         Chunk chunk = new Chunk(0, 0);
@@ -33,6 +36,8 @@ final class ChunkMesherTest {
         assertFalse(chunk.setBlockLight(0, GameConfig.CHUNK_HEIGHT, 0, 15));
     }
 
+    // Compare the center chunk and its one-block border with the world, including all four corners.
+    // Using a chunk just below zero on both axes catches mistakes when converting negative coordinates.
     @Test
     void snapshotMatchesAllNineChunksAcrossNegativeCoordinates() {
         try (World world = new World(tempDir.resolve("world.dat"), 123)) {
@@ -72,6 +77,8 @@ final class ChunkMesherTest {
         }
     }
 
+    // Edit the world on both sides of a chunk corner after taking a snapshot.
+    // Building from the same snapshot again must produce identical vertices and lighting.
     @Test
     void snapshotAndMeshRemainUnchangedAfterWorldMutation() {
         World world = new World(tempDir.resolve("world.dat"), 123);
@@ -95,6 +102,7 @@ final class ChunkMesherTest {
         assertArrayEquals(first.translucentVertices(), second.translucentVertices());
     }
 
+    // Stone hides one water face, but the water still lets all six stone faces be drawn.
     @Test
     void waterDoesNotDrawFacesAgainstOpaqueBlocks() {
         World world = new World(tempDir.resolve("world.dat"), 123);
@@ -107,6 +115,8 @@ final class ChunkMesherTest {
         assertEquals(6 * 6 * ChunkMesher.STRIDE_FLOATS, mesh.opaqueVertices().length);
     }
 
+    // Missing neighbors should look like sunlit air without loading new chunks.
+    // Below the world, the snapshot should return bedrock instead.
     @Test
     void missingNeighborsHaveStableAirAndSkyWithoutGeneratingTerrain() {
         World world = new World(tempDir.resolve("world.dat"), 123);

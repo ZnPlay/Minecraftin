@@ -6,9 +6,10 @@ import com.minecraftin.clone.util.Noise;
 import java.util.ArrayList;
 import java.util.List;
 
-// Generate repeatable terrain and trees from world coordinates, seed, and fixed generator settings.
+// The same world coordinates, seed, and settings produce the same terrain and trees.
 public final class TerrainGenerator {
 
+    // A biome groups columns with similar terrain, surface materials, and tree placement rules.
     private enum Biome {
         PLAINS,
         FOREST,
@@ -27,8 +28,7 @@ public final class TerrainGenerator {
         this.seaLevel = seaLevel;
     }
 
-    // Finish terrain before planning and placing trees; place all trunks before leaves so foliage
-    // cannot overwrite terrain or trunks.
+    // Fill each column with terrain, caves, and water before checking where trees can grow.
     public void generate(Chunk chunk) {
         int worldMinX = chunk.worldMinX();
         int worldMinZ = chunk.worldMinZ();
@@ -39,8 +39,7 @@ public final class TerrainGenerator {
 
         Biome[] biomes = new Biome[columnCount];
 
-        // Collect tree plans before placing any tree so earlier trees cannot change later placement
-        // checks.
+        // Plan all trees on bare terrain so one tree cannot affect another tree's placement checks.
         List<TreeSpec> plannedTrees = new ArrayList<>(16);
 
         for (int lx = 0; lx < GameConfig.CHUNK_SIZE; lx++) {
@@ -67,13 +66,11 @@ public final class TerrainGenerator {
                         block = BlockType.BEDROCK;
 
                     } else if (y > height) {
-                        // Above the terrain surface, fill through sea level with water and leave
-                        // higher cells as air.
+                        // Fill low areas with water up to sea level and leave air above.
                         block = y <= seaLevel ? BlockType.WATER : BlockType.AIR;
 
                     } else {
-                        // Keep a solid layer near bedrock and the terrain surface while carving
-                        // caves below.
+                        // Keep solid layers near bedrock and the surface when carving caves.
                         float caveThreshold = biome == Biome.MOUNTAIN ? 0.58f : 0.64f;
                         if (y > 5 && y < height - 3
                                 && Noise.fbm3(worldX * 0.055f, y * 0.090f, worldZ * 0.055f,
@@ -94,7 +91,7 @@ public final class TerrainGenerator {
                 int columnIndex = columnIndex(lx, lz);
                 int height = heights[columnIndex];
 
-                // Skip trees where terrain is at or below sea level plus one block.
+                // Trees need ground at least two blocks above sea level.
                 if (height <= seaLevel + 1) {
                     continue;
                 }
@@ -117,7 +114,7 @@ public final class TerrainGenerator {
             placeCanopy(chunk, tree);
         }
 
-        // New terrain needs a mesh but is not treated as an unsaved gameplay edit.
+        // New terrain needs a mesh, but generation alone should not trigger an autosave.
         chunk.markMeshDirty();
         chunk.clearModified();
     }
@@ -131,6 +128,8 @@ public final class TerrainGenerator {
         return localX * GameConfig.CHUNK_SIZE + localZ;
     }
 
+    // Score a forest as a starting area without building any chunks.
+    // Return Integer.MIN_VALUE when the area fails the land or forest requirements.
     public int forestSpawnRegionScore(int centerX, int centerZ) {
         SurfaceSample center = sampleSurface(centerX, centerZ);
 
@@ -149,8 +148,7 @@ public final class TerrainGenerator {
         int minHeight = Integer.MAX_VALUE;
         int maxHeight = Integer.MIN_VALUE;
 
-        // Sample surrounding terrain to favor broad, inland forest regions with limited height
-        // variation.
+        // Look for a broad inland forest with little change in elevation.
         for (int dz = -sampleRadius; dz <= sampleRadius; dz += sampleStep) {
             for (int dx = -sampleRadius; dx <= sampleRadius; dx += sampleStep) {
                 SurfaceSample sample = sampleSurface(centerX + dx, centerZ + dz);
@@ -181,7 +179,7 @@ public final class TerrainGenerator {
 
         int heightRange = maxHeight - minHeight;
 
-        // Reward higher continental noise as a proxy for inland terrain.
+        // A high continental noise value suggests the center lies farther inland.
         int inlandBonus = Math.round(Math.max(0.0f, center.continental() + 0.12f) * 60.0f);
 
         return forestCount * 9
@@ -192,9 +190,8 @@ public final class TerrainGenerator {
                 - Math.max(0, heightRange - 10) * 3;
     }
 
-    // Noise seed offsets are part of the generation contract.
-    // Changing them affects newly generated chunks and can create seams beside terrain stored in
-    // existing saves.
+    // Combine broad terrain patterns with smaller ridges and details to estimate one column's surface.
+    // Changing the seed offsets can make new terrain meet saved terrain at abrupt edges.
     private SurfaceSample sampleSurface(int worldX, int worldZ) {
         float continental = Noise.fbm2(worldX * 0.0019f, worldZ * 0.0019f, 5, 2.0f, 0.5f, seed + 17);
         float erosion = Noise.fbm2(worldX * 0.0036f, worldZ * 0.0036f, 4, 2.0f, 0.53f, seed + 23);
@@ -220,6 +217,7 @@ public final class TerrainGenerator {
         return new SurfaceSample(height, biome, continental);
     }
 
+    // Check mountain ridges before climate so a high ridge can override a hot or cold region.
     private Biome pickBiome(int height, float continental, float ridges, float temperature, float moisture) {
         if (ridges > 0.72f && continental > -0.20f) {
             return Biome.MOUNTAIN;
@@ -239,6 +237,7 @@ public final class TerrainGenerator {
         return Biome.PLAINS;
     }
 
+    // Choose the material for a solid layer based on the biome and depth below the surface.
     private BlockType selectStrataBlock(Biome biome, int y, int height, int topDepth) {
         if (y == height) {
             return switch (biome) {
@@ -257,15 +256,14 @@ public final class TerrainGenerator {
             };
         }
 
-        // Use periodic dirt bands in deep badlands strata; other deep layers are stone.
+        // Add a band of dirt every six blocks in the deep stone beneath badlands.
         return switch (biome) {
             case BADLANDS -> (y % 6 == 0) ? BlockType.DIRT : BlockType.STONE;
             default -> BlockType.STONE;
         };
     }
 
-    // Keep each tree inside one chunk so generation order cannot truncate or duplicate cross-chunk
-    // canopies.
+    // Plan a tree only if its trunk and leaves fit in one chunk so neighbors can load in any order.
     private TreeSpec planTree(Chunk chunk, Biome biome, int lx, int baseY, int lz, int worldX, int worldZ) {
         if (biome == Biome.DESERT || biome == Biome.BADLANDS || biome == Biome.MOUNTAIN) {
             return null;
@@ -278,7 +276,7 @@ public final class TerrainGenerator {
 
         int hash = Noise.hashInt(worldX, 0, worldZ, seed + 191);
 
-        // Apply a biome-specific threshold to the deterministic placement hash.
+        // Use a higher threshold in forests so more candidate locations grow trees.
         int chance = switch (biome) {
             case FOREST -> 34;
             case SNOW -> 10;
@@ -313,8 +311,8 @@ public final class TerrainGenerator {
         return new TreeSpec(lx, lz, baseY, trunkHeight);
     }
 
-    // Use a seeded offset within each world-space grid cell to distribute tree candidates
-    // consistently, including at negative coordinates.
+    // Use the world seed to choose one possible tree position in each grid cell.
+    // Floor division keeps the same spacing rules on both sides of the origin.
     private boolean matchesTreeGridSlot(Biome biome, int worldX, int worldZ) {
         int cellSize = biome == Biome.FOREST ? 5 : 6;
 
@@ -336,6 +334,7 @@ public final class TerrainGenerator {
         }
     }
 
+    // Build the canopy in layers that narrow to a single leaf at the top.
     private void placeCanopy(Chunk chunk, TreeSpec tree) {
         int topY = tree.topY();
 
@@ -367,6 +366,7 @@ public final class TerrainGenerator {
 
     }
 
+    // Build one horizontal layer of leaves around the trunk or at its tip.
     private void placeLeafLayer(Chunk chunk, int centerX, int y, int centerZ, int radius, boolean trimCorners) {
         if (radius <= 0) {
             trySetLeaf(chunk, centerX, y, centerZ);
@@ -384,6 +384,7 @@ public final class TerrainGenerator {
         }
     }
 
+    // Skip positions outside the chunk or in the bedrock layer.
     private void trySetLeaf(Chunk chunk, int x, int y, int z) {
         if (x < 0 || x >= GameConfig.CHUNK_SIZE || z < 0 || z >= GameConfig.CHUNK_SIZE) {
             return;
@@ -398,13 +399,16 @@ public final class TerrainGenerator {
         }
     }
 
+    // A tree plan stores its base within the chunk and the number of logs to place.
     private record TreeSpec(int lx, int lz, int baseY, int trunkHeight) {
 
+        // The first cell above the last log serves as the reference height for the canopy.
         int topY() {
             return baseY + trunkHeight;
         }
     }
 
+    // A surface sample describes one column for both terrain generation and the search for a spawn area.
     private record SurfaceSample(int height, Biome biome, float continental) {
     }
 }

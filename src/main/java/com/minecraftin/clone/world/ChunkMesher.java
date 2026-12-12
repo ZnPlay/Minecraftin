@@ -4,36 +4,32 @@ import com.minecraftin.clone.config.GameConfig;
 import com.minecraftin.clone.engine.TextureAtlas;
 import com.minecraftin.clone.util.FloatArrayBuilder;
 
-// Build chunk-local vertices from a snapshot; keep the layout aligned with WorldRenderer and
-// world.vert.
+// This class converts a chunk snapshot into vertices positioned relative to the chunk.
+// The order of vertex data must match WorldRenderer and the world.vert shader.
 public final class ChunkMesher {
 
-    // Each vertex has eight floats: XYZ, UV, face shade times AO, sky light, and block light.
+    // Each vertex stores XYZ position, UV texture coordinates, shade, sky light, and block light.
     public static final int STRIDE_FLOATS = 8;
 
     // Cache enum values to avoid allocating the same face array for every build.
     private static final Face[] FACES = Face.values();
 
-    // Map corner occlusion levels to brightness; two blocked sides always use the darkest level.
+    // Ambient occlusion (AO) darkens corners surrounded by full, opaque cubes.
+    // A corner blocked on both sides gets the darkest shade.
     private static final float[] AO_LEVELS = { 0.55f, 0.70f, 0.85f, 1.0f };
 
-    // Face rows follow Face.ordinal(); each row contains four XYZ corners in a/b/c/d order.
+    // Each row stores the XYZ coordinates of four corners in the order used for drawing.
+    // The rows follow the Face enum order of north, south, west, east, up, and down.
     private static final int[][] FACE_POSITIONS = {
-            // NORTH
             { 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0 },
-            // SOUTH
             { 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1 },
-            // WEST
             { 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0 },
-            // EAST
             { 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1 },
-            // UP
             { 0, 1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1 },
-            // DOWN
             { 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0 },
     };
 
-    // Use two tangent axes per face to sample neighboring cells around each corner.
+    // Two axes along each face point toward the cells used to shade its corners.
     private static final int[][] FACE_TANGENT1 = {
             { 1, 0, 0 }, { 1, 0, 0 }, { 0, 0, 1 }, { 0, 0, 1 }, { 1, 0, 0 }, { 1, 0, 0 },
     };
@@ -41,56 +37,43 @@ public final class ChunkMesher {
             { 0, 1, 0 }, { 0, 1, 0 }, { 0, 1, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, 1 },
     };
 
-    // Corner signs along the tangent axes must match FACE_POSITIONS and each other.
+    // These signs select the step direction along each axis for each corner in FACE_POSITIONS.
     private static final int[][] FACE_SU = {
-            // NORTH
             { 1, -1, -1, 1 },
-            // SOUTH
             { -1, 1, 1, -1 },
-            // WEST
             { -1, 1, 1, -1 },
-            // EAST
             { 1, -1, -1, 1 },
-            // UP
             { -1, 1, 1, -1 },
-            // DOWN
             { -1, -1, 1, 1 },
     };
     private static final int[][] FACE_SV = {
-            // NORTH
             { -1, -1, 1, 1 },
-            // SOUTH
             { -1, -1, 1, 1 },
-            // WEST
             { -1, -1, 1, 1 },
-            // EAST
             { -1, -1, 1, 1 },
-            // UP
             { -1, -1, 1, 1 },
-            // DOWN
             { -1, 1, 1, -1 },
     };
 
-    // Choose a quad diagonal from corner shading; reuse index arrays instead of allocating per
-    // face.
+    // Store both ways to split a face into triangles so the mesh can reuse the same corner indices.
     private static final int[] QUAD_ORDER_NORMAL = { 0, 1, 2, 2, 3, 0 };
     private static final int[] QUAD_ORDER_FLIPPED = { 1, 2, 3, 3, 0, 1 };
 
-    // Separate opaque and translucent vertices so blending can follow the opaque depth pass.
+    // Separate the vertices so the renderer can draw opaque faces before blending glass and water.
     public record MeshData(float[] opaqueVertices, float[] translucentVertices) {
     }
 
     private ChunkMesher() {
     }
 
-    // Cull hidden faces of full cubes; partial blocks emit all faces of their render boxes.
+    // Skip hidden faces of full cubes, but keep all faces of smaller shapes.
+    // Check for cancellation before building each horizontal layer.
     public static MeshData build(ChunkSnapshot chunk) {
         FloatArrayBuilder opaqueVertices = new FloatArrayBuilder(16384);
         FloatArrayBuilder translucentVertices = new FloatArrayBuilder(4096);
         ChunkSnapshot sampler = chunk;
 
-        // Keep scratch arrays local to this build so concurrent chunk jobs do not share mutable
-        // state.
+        // Each build gets its own temporary arrays so workers can build different chunks at once.
         FaceScratch scratch = new FaceScratch();
 
         for (int y = 0; y < GameConfig.CHUNK_HEIGHT; y++) {
@@ -108,8 +91,7 @@ public final class ChunkMesher {
                     FloatArrayBuilder targetVertices = block.isTranslucent() ? translucentVertices : opaqueVertices;
 
                     if (!block.isFullCube()) {
-                        // Emit every face of partial-block boxes to avoid holes in thin or stepped
-                        // geometry.
+                        // Keep all faces to avoid holes in thin shapes and stairs.
                         addBlockBoxes(targetVertices, sampler, block, x, y, z);
                         continue;
                     }
@@ -118,8 +100,7 @@ public final class ChunkMesher {
                         int neighborX = x + face.dx();
                         int neighborY = y + face.dy();
                         int neighborZ = z + face.dz();
-                        // Read neighbors from the snapshot border; meshing must not generate or
-                        // access mutable chunks.
+                        // The snapshot border lets workers read neighbors without loading chunks.
                         BlockType neighbor = chunk.get(neighborX, neighborY, neighborZ);
 
                         if (!shouldRenderFace(block, neighbor)) {
@@ -141,12 +122,13 @@ public final class ChunkMesher {
         return new MeshData(opaqueVertices.toArray(), translucentVertices.toArray());
     }
 
+    // A full cube needs a face wherever the adjacent block could leave that face visible.
     private static boolean shouldRenderFace(BlockType current, BlockType neighbor) {
         if (neighbor == BlockType.AIR) {
             return true;
         }
 
-        // Hide water-to-water faces and faces against opaque full cubes.
+        // Hide faces between any two water strengths and against opaque full cubes.
         if (current.isWaterBlock()) {
             return !neighbor.isWaterBlock() && (!neighbor.isFullCube() || neighbor.isTransparent());
         }
@@ -164,8 +146,7 @@ public final class ChunkMesher {
         return neighbor.isTransparent();
     }
 
-    // Average neighboring light samples at each corner and apply ambient occlusion from nearby full
-    // opaque blocks.
+    // Shade each corner of a full cube using nearby light samples and ambient occlusion.
     private static void addFace(
             FloatArrayBuilder out,
             ChunkSnapshot sampler,
@@ -214,8 +195,8 @@ public final class ChunkMesher {
             int ao = (side1 && side2) ? 0 : 3 - ((side1 ? 1 : 0) + (side2 ? 1 : 0) + (corner ? 1 : 0));
             shade[i] = faceShade * AO_LEVELS[ao];
 
-            // Average four light samples per corner; substitute the base sample for full opaque
-            // cells to avoid excess darkening.
+            // Average the light in four cells around each corner.
+            // Use the base sample for blocked cells to avoid darkening the corner twice.
             int sumSky = baseSky;
             int sumBlock = baseBlock;
 
@@ -230,7 +211,7 @@ public final class ChunkMesher {
             blockLight[i] = sumBlock / (4.0f * LightEngine.MAX_LIGHT);
         }
 
-        // Map corners a/b/c/d to UV bottom-left/bottom-right/top-right/top-left.
+        // Map the corners to the bottom left, bottom right, top right, and top left of the texture.
         float[] px = scratch.px;
         float[] py = scratch.py;
         float[] pz = scratch.pz;
@@ -250,7 +231,7 @@ public final class ChunkMesher {
         v[2] = v0;
         v[3] = v0;
 
-        // Choose the diagonal from corner shading to reduce directional interpolation artifacts.
+        // Use the brighter diagonal to reduce visible shading lines across the face.
         boolean flip = shade[0] + shade[2] < shade[1] + shade[3];
         int[] order = flip ? QUAD_ORDER_FLIPPED : QUAD_ORDER_NORMAL;
 
@@ -260,11 +241,10 @@ public final class ChunkMesher {
         }
     }
 
-    // Emit all local boxes for a partial block, such as the two stair boxes or three fence boxes.
+    // Draw all boxes that form a partial block, such as the two steps of a stair.
     private static void addBlockBoxes(FloatArrayBuilder out, ChunkSnapshot sampler, BlockType block, int x, int y,
             int z) {
-        // Use the partial block's own cell light without corner AO; emissive blocks therefore light
-        // themselves.
+        // Use the block's own light levels for every corner so a torch lights its own shape.
         float skyLight = sampler.sky(x, y, z) / (float) LightEngine.MAX_LIGHT;
         float blockLight = sampler.block(x, y, z) / (float) LightEngine.MAX_LIGHT;
 
@@ -273,9 +253,8 @@ public final class ChunkMesher {
         }
     }
 
-    // Place local boxes in chunk coordinates and crop UVs to their position within a unit block.
-    // Keep crop orientation aligned with addBoxFace instead of stretching the entire tile onto each
-    // small face.
+    // Move the box into chunk coordinates and crop the texture to match its portion of the block.
+    // Keep the crop aligned with the corner order in addBoxFace().
     private static void addBox(FloatArrayBuilder out, BlockType block, float x, float y, float z,
             BlockBounds bounds, float skyLight, float blockLight) {
         float minX = x + bounds.minX();
@@ -285,8 +264,7 @@ public final class ChunkMesher {
         float maxY = y + bounds.maxY();
         float maxZ = z + bounds.maxZ();
 
-        // Clamp texture fractions for boxes extending above one cell, such as fence posts, to avoid
-        // sampling another tile.
+        // Limit texture coordinates to this tile even when a fence post extends above its cell.
         float x0f = clamp01(bounds.minX());
         float y0f = clamp01(bounds.minY());
         float z0f = clamp01(bounds.minZ());
@@ -301,7 +279,7 @@ public final class ChunkMesher {
             float uSpan = TextureAtlas.u1(tile) - u0;
             float vSpan = TextureAtlas.v1(tile) - v0;
 
-            // Map the cropped texture top to the box top and the cropped bottom to the box bottom.
+            // Flip the vertical coordinate because texture rows run down while block height increases upward.
             float sideV0 = v0 + (1.0f - y1f) * vSpan;
             float sideV1 = v0 + (1.0f - y0f) * vSpan;
 
@@ -390,6 +368,7 @@ public final class ChunkMesher {
         }
     }
 
+    // Split the rectangle into two triangles that share the diagonal from corner A to corner C.
     private static void addQuad(
             FloatArrayBuilder out,
             float ax, float ay, float az,
@@ -407,7 +386,7 @@ public final class ChunkMesher {
         out.add(ax, ay, az, u0, v1, shade, skyLight, blockLight);
     }
 
-    // Reuse per-face scratch arrays within this build to avoid repeated small allocations.
+    // One set of arrays holds the four corners of the current face and is reused throughout the build.
     private static final class FaceScratch {
         private final float[] shade = new float[4];
         private final float[] sky = new float[4];

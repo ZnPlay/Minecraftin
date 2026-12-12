@@ -18,12 +18,15 @@ import java.nio.file.Path;
 
 import static org.lwjgl.opengl.GL33C.*;
 
-// Controlled production-atlas/shader pixel checks. Run separately from headless JUnit tests.
+// Draw whole ladder and torch tiles on rectangles to test gaps at each texture resolution.
+// Compare both draw orders against a wall without using the cropped faces of a placed torch.
 public final class CutoutRegressionFixture {
     private static final int SIZE = 128;
 
     private CutoutRegressionFixture() { }
 
+    // With the original shader installed, pass baseline to expect differences between draw orders.
+    // The argument changes the expected result and leaves the shader choice to the classpath.
     public static void main(String[] args) throws Exception {
         boolean baseline = args.length > 0 && args[0].equals("baseline");
         try (Window window = new Window()) {
@@ -32,6 +35,8 @@ public final class CutoutRegressionFixture {
         }
     }
 
+    // Draw each cutout before and after the wall and compare the results pixel by pixel.
+    // Also check how much of the wall the cutout hides as texture resolution falls.
     static void run(boolean requireCorrect) throws Exception {
         Path output = Path.of("build/reports/graphics-regression", requireCorrect ? "fixed" : "baseline");
         Files.createDirectories(output);
@@ -68,7 +73,9 @@ public final class CutoutRegressionFixture {
             shader.setFloat("uFogFar", 200);
             shader.setFloat("uDayLight", 1);
             shader.setInt("uAtlas", 0);
-            shader.setInt("uOpaquePass", 1); // Absent in the original shader; safely ignored there.
+            // Use the opaque pass for cutouts when available.
+            // The original shader lacks this input, so the setter skips it.
+            shader.setInt("uOpaquePass", 1);
             atlas.bind(0);
             glViewport(0, 0, SIZE, SIZE);
             glEnable(GL_DEPTH_TEST);
@@ -83,12 +90,13 @@ public final class CutoutRegressionFixture {
                          Mesh background = new Mesh(quad(wall, .5f), GL_TRIANGLES, 3, 2, 3)) {
                         double baseCoverage = 0;
                         for (int lod = 0; lod <= 4; lod++) {
-                            // Force the real generated mip level to isolate alpha/depth behavior.
+                            // Force one texture resolution at a time for both draw orders.
                             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, lod);
                             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, lod);
                             int[] frontFirst = draw(foreground, background);
                             int[] backFirst = draw(background, foreground);
                             int[] wallOnly = draw(background, background);
+                            // Compare with the wall alone to count pixels covered by the cutout.
                             int changed = 0, foregroundPixels = 0;
                             for (int i = 0; i < frontFirst.length; i++) {
                                 if (frontFirst[i] != backFirst[i]) changed++;
@@ -124,6 +132,7 @@ public final class CutoutRegressionFixture {
         if (!requireCorrect && allDifferences == 0) throw new AssertionError("Original cutout issue was not reproduced");
     }
 
+    // Draw both meshes on a clean background and read back their RGB colors for comparison.
     private static int[] draw(Mesh first, Mesh second) {
         glClearColor(.1f, .2f, .9f, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -143,6 +152,7 @@ public final class CutoutRegressionFixture {
         }
     }
 
+    // Cover the full image with two triangles at a fixed depth so both tiles line up exactly.
     private static float[] quad(int tile, float z) {
         float u0 = TextureAtlas.u0(tile), u1 = TextureAtlas.u1(tile);
         float v0 = TextureAtlas.v0(tile), v1 = TextureAtlas.v1(tile);
@@ -156,6 +166,7 @@ public final class CutoutRegressionFixture {
         return out.toArray();
     }
 
+    // Flip the rows because OpenGL starts at the bottom and PNG images start at the top.
     private static void writeImage(Path file, int[] pixels) throws Exception {
         BufferedImage image = new BufferedImage(SIZE, SIZE, BufferedImage.TYPE_INT_ARGB);
         for (int y = 0; y < SIZE; y++) {

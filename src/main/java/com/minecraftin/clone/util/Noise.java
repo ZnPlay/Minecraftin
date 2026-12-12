@@ -1,13 +1,14 @@
 package com.minecraftin.clone.util;
 
-// Deterministic value noise for terrain and caves; results depend only on inputs and seed.
+// Generate smoothly varying values for terrain and caves.
+// The same seed and coordinates give the same result each time.
 public final class Noise {
 
     private Noise() {
     }
 
-    // Combine layers at different frequencies and amplitudes.
-    // Lacunarity scales frequency and gain scales amplitude; normalize by total amplitude.
+    // Blend layers of noise across the horizontal plane to add detail at different scales.
+    // Lacunarity multiplies the frequency of each new layer, and gain multiplies its weight.
     public static float fbm2(float x, float z, int octaves, float lacunarity, float gain, long seed) {
         float amplitude = 1.0f;
         float frequency = 1.0f;
@@ -21,11 +22,12 @@ public final class Noise {
             frequency *= lacunarity;
         }
 
-        // Normalize by total amplitude so adding octaves does not increase the output range.
+        // Divide by the total weight to keep extra layers from expanding the output range.
         return norm == 0.0f ? 0.0f : sum / norm;
     }
 
-    // Three-dimensional layered noise for cave shapes, normalized by total amplitude.
+    // Sample noise at several scales in three dimensions so cave shapes can vary with height.
+    // Divide by the total weight, returning zero if the weights sum to zero.
     public static float fbm3(float x, float y, float z, int octaves, float lacunarity, float gain, long seed) {
         float amplitude = 1.0f;
         float frequency = 1.0f;
@@ -42,7 +44,7 @@ public final class Noise {
         return norm == 0.0f ? 0.0f : sum / norm;
     }
 
-    // Smoothly interpolate the four surrounding lattice values.
+    // Blend the four corners of the surrounding grid square to get a smooth value at this point.
     public static float value2(float x, float z, long seed) {
         int x0 = fastFloor(x);
         int z0 = fastFloor(z);
@@ -65,7 +67,7 @@ public final class Noise {
         return lerp(nx0, nx1, sz);
     }
 
-    // Smoothly interpolate the eight surrounding lattice values.
+    // Blend the eight corners of the surrounding grid cube along X, then Y, then Z.
     public static float value3(float x, float y, float z, long seed) {
         int x0 = fastFloor(x);
         int y0 = fastFloor(y);
@@ -101,7 +103,7 @@ public final class Noise {
         return lerp(c0, c1, sz);
     }
 
-    // Mix bits deterministically for procedural variation; this is not a cryptographic hash.
+    // Mix the input bits so nearby numbers can produce very different terrain samples.
     public static long hash(long x) {
         x ^= (x >>> 30);
         x *= 0xBF58476D1CE4E5B9L;
@@ -111,6 +113,7 @@ public final class Noise {
         return x;
     }
 
+    // Combine the seed and coordinates so the same location always gives the same integer.
     public static int hashInt(int x, int y, int z, long seed) {
         long h = seed;
         h ^= 0x9E3779B97F4A7C15L * x;
@@ -119,7 +122,7 @@ public final class Noise {
         return (int) hash(h);
     }
 
-    // Map a 2D lattice point and seed to a deterministic value in [-1, 1].
+    // Give each grid point on the XZ plane a repeatable value between -1 and 1.
     private static float hash2ToUnit(int x, int z, long seed) {
         long h = seed;
         h ^= 0x9E3779B97F4A7C15L * x;
@@ -127,7 +130,7 @@ public final class Noise {
         return toUnit(hash(h));
     }
 
-    // Map a 3D lattice point and seed to a deterministic value in [-1, 1].
+    // Include height in the hash so points above one another can have different values.
     private static float hash3ToUnit(int x, int y, int z, long seed) {
         long h = seed;
         h ^= 0x9E3779B97F4A7C15L * x;
@@ -136,23 +139,25 @@ public final class Noise {
         return toUnit(hash(h));
     }
 
+    // Scale the lowest 31 bits to the range from -1 to 1.
     private static float toUnit(long value) {
         int bits = (int) (value & 0x7FFFFFFF);
         float normalized = bits / (float) 0x7FFFFFFF;
         return normalized * 2.0f - 1.0f;
     }
 
-    // Correct truncation toward zero so negative fractional coordinates use the lower grid cell.
+    // Round down so a coordinate just below zero falls in cell -1.
     private static int fastFloor(float v) {
         int i = (int) v;
         return v < i ? i - 1 : i;
     }
 
-    // Use a cubic curve with zero slope at lattice boundaries to smooth interpolation.
+    // Flatten the curve at both ends so neighboring cells join without a sharp change in slope.
     private static float smooth(float t) {
         return t * t * (3.0f - 2.0f * t);
     }
 
+    // Move a fraction t of the way from a to b.
     private static float lerp(float a, float b, float t) {
         return a + (b - a) * t;
     }

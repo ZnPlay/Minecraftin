@@ -4,7 +4,9 @@ import java.io.IOException;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
+// These tests check how save results affect the warning and the player's choices on exit.
 final class SaveControllerTest {
+    // A failed autosave should show a warning without starting an exit.
     @Test
     void failedAutosaveRemainsVisibleUntilSuccessfulRetry() {
         SaveController state = new SaveController();
@@ -17,6 +19,7 @@ final class SaveControllerTest {
         assertFalse(state.exitReady());
     }
 
+    // Canceling the exit keeps the warning until another save succeeds.
     @Test
     void failedExitCanRetryOrReturnWithoutDiscardingFailure() {
         SaveController state = new SaveController();
@@ -32,6 +35,8 @@ final class SaveControllerTest {
         assertFalse(state.hasFailure());
     }
 
+    // The game can discard unsaved edits only after the player requests and confirms that choice.
+    // Canceling the confirmation should return to the original save error.
     @Test
     void discardRequiresExplicitSecondConfirmationAndCanBeCancelled() {
         SaveController state = new SaveController();

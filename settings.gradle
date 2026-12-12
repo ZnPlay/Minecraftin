@@ -1,1 +1,2 @@
+// Keep the project name stable across checkouts so the distribution filenames stay consistent.
 rootProject.name = 'minecraftin-clone'

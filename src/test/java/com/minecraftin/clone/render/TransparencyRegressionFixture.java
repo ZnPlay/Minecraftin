@@ -17,8 +17,8 @@ import java.util.Map;
 
 import static org.lwjgl.opengl.GL33C.*;
 
-// Exercise the actual renderer passes against alpha-over reference pixels, with deterministic
-// geometry installed into its caches so worker timing and terrain do not affect the result.
+// These checks compare the renderer's blended colors with predictions from separate images.
+// Fixed shapes in the renderer's cache keep terrain and background work from affecting the result.
 final class TransparencyRegressionFixture {
     private static final int SIZE = 128;
     private static final float GLASS_ALPHA = 128f / 255;
@@ -26,6 +26,8 @@ final class TransparencyRegressionFixture {
 
     private TransparencyRegressionFixture() { }
 
+    // Render glass alone and with particles or clouds on either side of it.
+    // Compare the center pixel with the color expected from the order of the layers.
     static void run() throws Exception {
         StringBuilder report = new StringBuilder();
         try (WorldRenderer renderer = new WorldRenderer(); World world = new World(Path.of("unused-fixture.dat"), 123)) {
@@ -60,6 +62,7 @@ final class TransparencyRegressionFixture {
                     int[] particle = render(renderer, world, camera);
                     setPane(renderer, world, true, false);
                     int[] combined = render(renderer, world, camera);
+                    // Both faces of the translucent cube contribute to the center pixel.
                     float particleAlpha = transparentParticle ? 1 - (1 - GLASS_ALPHA) * (1 - GLASS_ALPHA) : 1;
                     float[] expected = front ? over(particle, glass, background, particleAlpha)
                             : over(glass, particle, background, GLASS_ALPHA);
@@ -83,6 +86,7 @@ final class TransparencyRegressionFixture {
                 int[] combined = render(renderer, world, camera);
                 float[] expected = y < 150 ? over(glass, cloud, background, GLASS_ALPHA)
                         : over(cloud, glass, background, CLOUD_ALPHA);
+                // At cloud height, the center pixel should look the same as glass alone.
                 if (y == 150) expected = new float[] {glass[0], glass[1], glass[2]};
                 check("cloud plane camera y=" + y, combined, expected, report);
             }
@@ -97,6 +101,8 @@ final class TransparencyRegressionFixture {
         System.out.print(report);
     }
 
+    // Compare the sky with and without a fence that extends above the highest row of blocks.
+    // Small camera shifts should never make the visible top disappear.
     private static void checkFenceOverhang(WorldRenderer renderer, World world, StringBuilder report) throws Exception {
         setParticle(renderer, false, false, false);
         Chunk chunk = world.getChunkIfLoaded(0, 0);
@@ -123,6 +129,7 @@ final class TransparencyRegressionFixture {
         }
     }
 
+    // Read all four color channels as one integer per pixel for exact image comparisons.
     private static int[] imagePixels() {
         ByteBuffer pixels = MemoryUtil.memAlloc(SIZE * SIZE * 4);
         try {
@@ -133,6 +140,8 @@ final class TransparencyRegressionFixture {
         } finally { MemoryUtil.memFree(pixels); }
     }
 
+    // Time full frames over 25 artificial water chunks with a moving camera and a still one.
+    // Then check when the renderer reuses or releases its stored geometry.
     private static void measureTransparencyBatch(WorldRenderer renderer, World world, StringBuilder report) throws Exception {
         @SuppressWarnings("unchecked") Map<ChunkPos, AutoCloseable> meshes = (Map<ChunkPos, AutoCloseable>) get(renderer, "chunkMeshes");
         @SuppressWarnings("unchecked") Map<ChunkPos, Chunk> chunks = (Map<ChunkPos, Chunk>) get(world, "chunks");
@@ -174,6 +183,7 @@ final class TransparencyRegressionFixture {
         set(renderer, "transparencyDirty", true);
         double[] movingMillis = new double[60];
         int faceCount = 0;
+        // Skip the first 20 frame times and wait for the GPU to finish each measured frame.
         for (int frame = 0; frame < 80; frame++) {
             camera.setPosition(8 + frame * .01f, 120, 60);
             glFinish();
@@ -197,7 +207,7 @@ final class TransparencyRegressionFixture {
                 .append((System.nanoTime() - start) / 60_000_000.0)
                 .append(" (sort/upload cache reused; synthetic fixture, not gameplay FPS)\n");
 
-        // Turning away empties the draw batch, but all 25 meshes must survive the turn.
+        // Turning away should clear the visible water vertices but keep all 25 nearby meshes.
         int[] beforeTurn = imagePixels();
         camera.setRotation(90, 0);
         renderer.render(world, camera, SIZE, SIZE, null);
@@ -210,8 +220,8 @@ final class TransparencyRegressionFixture {
             throw new AssertionError("Water changed after turning back to the same view");
         }
 
-        // Four layers exceed the staging cache limit. Upload every vertex, then let the
-        // oversized array go even if the camera stays still.
+        // Four copies of each face need more temporary storage than the renderer should keep.
+        // Upload every vertex and release the oversized array even if the camera stays still.
         int visibleBeforeExpansion = ((List<?>) get(renderer, "translucentFaces")).size();
         for (AutoCloseable mesh : meshes.values()) {
             @SuppressWarnings("unchecked") List<Object> layer = (List<Object>) get(mesh, "translucent");
@@ -226,7 +236,7 @@ final class TransparencyRegressionFixture {
             throw new AssertionError("Oversized transparent batch was truncated or retained");
         }
 
-        // Of the 5x5 chunks, only (2, 0) lies exactly on the circular retention boundary.
+        // Move the camera so only chunk (2, 0) stays in range, exactly at the render limit.
         int boundaryX = (GameConfig.RENDER_DISTANCE_CHUNKS + 2) * GameConfig.CHUNK_SIZE;
         camera.setPosition(boundaryX, 120, 0);
         renderer.render(world, camera, SIZE, SIZE, null);
@@ -238,6 +248,7 @@ final class TransparencyRegressionFixture {
         if (!meshes.isEmpty()) throw new AssertionError("Mesh retained beyond the render radius");
     }
 
+    // Sample the center pixel where the test shapes overlap and return its red, green and blue values.
     private static int[] render(WorldRenderer renderer, World world, Camera camera) {
         renderer.render(world, camera, SIZE, SIZE, null);
         ByteBuffer pixel = MemoryUtil.memAlloc(4);
@@ -247,12 +258,15 @@ final class TransparencyRegressionFixture {
         } finally { MemoryUtil.memFree(pixel); }
     }
 
+    // Both images already include the background, so subtract it from the farther layer.
+    // Only the fraction that passes through the nearer layer should change the final color.
     private static float[] over(int[] near, int[] far, int[] background, float alpha) {
         return new float[] {near[0] + (far[0] - background[0]) * (1 - alpha),
                 near[1] + (far[1] - background[1]) * (1 - alpha),
                 near[2] + (far[2] - background[2]) * (1 - alpha)};
     }
 
+    // Allow up to three levels of rounding error in each color channel.
     private static void check(String label, int[] actual, float[] expected, StringBuilder report) {
         float maxError = 0;
         for (int i = 0; i < 3; i++) maxError = Math.max(maxError, Math.abs(actual[i] - expected[i]));
@@ -262,6 +276,8 @@ final class TransparencyRegressionFixture {
         if (maxError > 3) throw new AssertionError(label + " alpha-over mismatch: " + maxError);
     }
 
+    // Replace the chunk's cached geometry with a single glass pane or an empty mesh.
+    // Leave the chunk marked as up to date so a background rebuild cannot replace the test scene.
     private static void setPane(WorldRenderer renderer, World world, boolean enabled, boolean horizontal) throws Exception {
         @SuppressWarnings("unchecked") Map<ChunkPos, AutoCloseable> meshes = (Map<ChunkPos, AutoCloseable>) get(renderer, "chunkMeshes");
         AutoCloseable old = meshes.remove(new ChunkPos(0, 0));
@@ -277,6 +293,7 @@ final class TransparencyRegressionFixture {
         world.getChunkIfLoaded(0, 0).clearMeshDirty();
     }
 
+    // Clear old particles and optionally place one stationary cube in front of or behind the pane.
     private static void setParticle(WorldRenderer renderer, boolean enabled, boolean translucent, boolean front) throws Exception {
         @SuppressWarnings("unchecked") List<Object> particles = (List<Object>) get(renderer, "breakParticles");
         particles.clear();
@@ -293,6 +310,7 @@ final class TransparencyRegressionFixture {
         set(renderer, "breakParticleMeshDirty", true);
     }
 
+    // Match the cached camera cell to prevent the renderer from replacing the test cloud.
     private static void prepareCloud(WorldRenderer renderer, Camera camera, boolean enabled) throws Exception {
         set(renderer, "cachedCloudCellX", (int) Math.floor(camera.position().x / 12));
         set(renderer, "cachedCloudCellZ", (int) Math.floor(camera.position().z / 12));
@@ -301,6 +319,7 @@ final class TransparencyRegressionFixture {
                 100,150,100, -100,150,100, -100,150,-100} : new float[0]);
     }
 
+    // Use a horizontal glass pane for cloud tests and a vertical pane for particle tests.
     private static float[] pane(boolean horizontal) {
         FloatArrayBuilder vertices = new FloatArrayBuilder(48);
         float u = (TextureAtlas.u0(AtlasTiles.GLASS) + TextureAtlas.u1(AtlasTiles.GLASS)) * .5f;
@@ -311,6 +330,7 @@ final class TransparencyRegressionFixture {
         return vertices.toArray();
     }
 
+    // Give the whole tile one color and opacity so the sampled position cannot change the result.
     private static void fillTile(int tile, int r, int g, int b, int a) {
         ByteBuffer pixels = MemoryUtil.memAlloc(16 * 16 * 4);
         try {
@@ -320,12 +340,14 @@ final class TransparencyRegressionFixture {
         } finally { MemoryUtil.memFree(pixels); }
     }
 
+    // Inspect private renderer and world data without exposing test accessors in the game.
     private static Object get(Object target, String name) throws Exception {
         Field field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);
         return field.get(target);
     }
 
+    // Replace private state to control what the next frame renders.
     private static void set(Object target, String name, Object value) throws Exception {
         Field field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);

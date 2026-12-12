@@ -16,8 +16,8 @@ import java.util.Map;
 
 import static org.lwjgl.opengl.GL33C.*;
 
-// Build HUD geometry directly in normalized device coordinates, without camera matrices.
-// Panels, icons, and text share one mesh and atlas; the crosshair is drawn separately.
+// Draw the heads-up display (HUD) in screen coordinates from -1 to 1, with zero at the center.
+// Panels, icons and text share a mesh, and the crosshair has its own mesh.
 public final class HudRenderer implements AutoCloseable {
 
     private static final float TEXT_PIXEL_WIDTH = 0.005f;
@@ -30,10 +30,10 @@ public final class HudRenderer implements AutoCloseable {
 
     private static final int FONT_GLYPH_SPACING = 1;
 
-    // Text height in normalized device coordinates, used to center titles and page labels.
+    // Use the height of a full character to center titles and page labels vertically.
     private static final float TEXT_BLOCK_HEIGHT = FONT_GLYPH_HEIGHT * TEXT_PIXEL_HEIGHT;
 
-    // Specify slot height in NDC and adjust width by aspect ratio to keep slots square.
+    // Set the hotbar slot height first and adjust its width to keep the slot square.
     private static final float HOTBAR_SLOT_HEIGHT = 0.15f;
 
     private static final float HOTBAR_Y = -0.97f;
@@ -44,8 +44,7 @@ public final class HudRenderer implements AutoCloseable {
     public static final int CREATIVE_ROWS = 5;
     public static final int CREATIVE_SLOTS_PER_PAGE = CREATIVE_COLUMNS * CREATIVE_ROWS;
 
-    // Inventory and chest layouts use NDC dimensions; convert horizontal sizes by the viewport
-    // aspect ratio.
+    // Shrink the inventory grid when the window is too narrow for the preferred slot height.
     private static final float CREATIVE_SLOT_HEIGHT = 0.16f;
     private static final float CREATIVE_GAP = 0.0f;
     private static final float CREATIVE_GRID_TOP = 0.62f;
@@ -53,7 +52,7 @@ public final class HudRenderer implements AutoCloseable {
     private static final float CREATIVE_PANEL_PAD_TOP = 0.13f;
     private static final float CREATIVE_PANEL_PAD_BOTTOM = 0.11f;
 
-    // Use light upper/left edges and dark lower/right edges to make panels appear raised.
+    // Use light top and left edges with dark bottom and right edges to make panels look raised.
     private static final float[] UI_BLACK_BORDER = new float[] { 0.0f, 0.0f, 0.0f, 1.0f };
     private static final float[] UI_PANEL_FACE = new float[] { 0.776f, 0.776f, 0.776f, 1.0f };
     private static final float[] UI_PANEL_LIGHT = new float[] { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -70,7 +69,7 @@ public final class HudRenderer implements AutoCloseable {
     private static final float[] HOTBAR_BORDER = new float[] { 0.55f, 0.55f, 0.55f, 0.75f };
     private static final float[] HOTBAR_SELECTION = new float[] { 1.0f, 1.0f, 1.0f, 1.0f };
 
-    // Highlight the inventory entry matching the selected hotbar block; this is not mouse hover.
+    // Highlight the block selected in the hotbar even when the pointer is elsewhere.
     private static final float[] SLOT_HIGHLIGHT = new float[] { 1.0f, 1.0f, 1.0f, 0.45f };
 
     // Use shadowed light text for overlays and unshadowed dark text for panel titles.
@@ -82,7 +81,7 @@ public final class HudRenderer implements AutoCloseable {
 
     private static final float[] CROSSHAIR_COLOR = new float[] { 0.92f, 0.92f, 0.92f, 0.9f };
 
-    // Border thickness is measured in NDC Y units; divide by aspect ratio for X.
+    // Divide vertical border thickness by the width-to-height ratio to get the horizontal thickness.
     private static final float PANEL_BORDER_Y = 0.010f;
     private static final float BEVEL_Y = 0.008f;
 
@@ -95,7 +94,7 @@ public final class HudRenderer implements AutoCloseable {
     private static final float CHEST_PANEL_PAD_TOP = 0.13f;
     private static final float CHEST_PANEL_PAD_BOTTOM = 0.10f;
 
-    // Bake different face shades into icons to suggest depth without world lighting.
+    // Give each face a fixed shade so icons look three-dimensional without world lighting.
     private static final float ICON_TOP_SHADE = 1.0f;
     private static final float ICON_FRONT_SHADE = 0.82f;
     private static final float ICON_SIDE_SHADE = 0.55f;
@@ -110,12 +109,13 @@ public final class HudRenderer implements AutoCloseable {
             "00000"
     };
 
-    // Each glyph contains seven top-to-bottom rows of five pixels; '1' pixels are drawn.
+    // Each character shape (glyph) has seven rows of five pixels, starting at the top.
+    // A '1' marks a pixel to draw.
     private static final Map<Character, String[]> FONT = createFont();
 
     private final ShaderProgram shader;
 
-    // Borrow the world atlas so HUD icons match world textures; WorldRenderer owns its lifetime.
+    // Borrow the world atlas so each icon matches the texture on the corresponding block.
     private final TextureAtlas atlas;
 
     // Sample the center of the white tile for solid-color geometry.
@@ -124,15 +124,14 @@ public final class HudRenderer implements AutoCloseable {
 
     private final Mesh crosshair;
 
-    // Cache panels, icons, hotbar labels, and debug text in one mesh; rebuild when any visible
-    // content or viewport changes.
+    // The hotbar mesh also holds the open panel, icons, labels and debug text.
     private final Mesh hotbarMesh;
 
     private final FloatArrayBuilder hotbarVertices = new FloatArrayBuilder(32768);
 
     private int cachedSelectedIndex = Integer.MIN_VALUE;
 
-    // Compare content snapshots instead of hashes so collisions cannot hide a HUD update.
+    // Compare copies of the previous HUD data so edits to an existing array still trigger a mesh rebuild.
     private BlockType[] cachedHotbar;
 
     private BlockType[] cachedCreativeBlocks;
@@ -149,7 +148,8 @@ public final class HudRenderer implements AutoCloseable {
 
     private int cachedViewportHeight = Integer.MIN_VALUE;
 
-    // The atlas is borrowed from WorldRenderer and must outlive this HUD.
+    // Build the HUD shader and meshes using the atlas shared with WorldRenderer.
+    // Keep that atlas alive until the HUD closes.
     public HudRenderer(TextureAtlas atlas) {
         this.atlas = atlas;
         whiteU = (TextureAtlas.u0(AtlasTiles.WHITE) + TextureAtlas.u1(AtlasTiles.WHITE)) * 0.5f;
@@ -163,6 +163,8 @@ public final class HudRenderer implements AutoCloseable {
         }
     }
 
+    // Draw the HUD over the world with depth testing disabled.
+    // Hide the crosshair while either inventory panel is open.
     public void render(BlockType[] hotbar, int selectedIndex, boolean showHotbarLabel, boolean creativeInventoryOpen,
             BlockType[] creativeBlocks, int creativePage, int creativeTotalPages, boolean chestOpen,
             String[] debugLines, int viewportWidth, int viewportHeight) {
@@ -179,8 +181,7 @@ public final class HudRenderer implements AutoCloseable {
             updateCrosshairMesh(viewportAspect);
         }
 
-        // Rebuild when any HUD content, panel state, label visibility, debug text, or viewport
-        // changes.
+        // Rebuild the shared mesh when the viewport, hotbar, panel state, labels or debug text change.
         if (viewportChanged
                 || !Arrays.equals(hotbar, cachedHotbar)
                 || selectedIndex != cachedSelectedIndex
@@ -214,20 +215,20 @@ public final class HudRenderer implements AutoCloseable {
         glEnable(GL_DEPTH_TEST);
     }
 
+    // Release only the resources created for the HUD and leave the shared atlas to WorldRenderer.
     @Override
     public void close() {
-        // The shared atlas is owned and released by WorldRenderer.
         try (shader; crosshair; hotbarMesh) {
         }
     }
 
-    // Return at least one page so an empty inventory still has stable layout and cache state.
+    // Keep one page for an empty inventory so the panel can still show a valid page number.
     public static int creativeTotalPages(int blockCount) {
         return blockCount <= 0 ? 1 : 1 + (blockCount - 1) / CREATIVE_SLOTS_PER_PAGE;
     }
 
-    // Convert GLFW logical window coordinates to the HUD's NDC layout.
-    // Use logical window dimensions here, not high-DPI framebuffer pixels.
+    // Return the block's index across all pages, or -1 when the cursor misses a filled slot.
+    // Use window dimensions because GLFW reports cursor positions in window units even on high-DPI screens.
     public static int creativeSlotAt(double mouseX, double mouseY, int windowWidth, int windowHeight, int page,
             int blockCount) {
         if (windowWidth <= 0 || windowHeight <= 0 || blockCount <= 0
@@ -236,6 +237,7 @@ public final class HudRenderer implements AutoCloseable {
             return -1;
         }
 
+        // Map the top-left window origin to (-1, 1) and flip the Y axis so positive Y points up.
         double ndcX = (mouseX / (double) windowWidth) * 2.0 - 1.0;
         double ndcY = 1.0 - (mouseY / (double) windowHeight) * 2.0;
 
@@ -247,6 +249,7 @@ public final class HudRenderer implements AutoCloseable {
         float cellWidth = slotWidth + CREATIVE_GAP;
         float cellHeight = slotHeight + CREATIVE_GAP;
 
+        // Include the top and left edges of each slot and exclude the bottom and right edges.
         for (int row = 0; row < CREATIVE_ROWS; row++) {
             float slotY = CREATIVE_GRID_TOP - row * cellHeight - slotHeight;
             if (ndcY <= slotY || ndcY > slotY + slotHeight) {
@@ -267,13 +270,12 @@ public final class HudRenderer implements AutoCloseable {
         return -1;
     }
 
-    // Convert NDC height to width using the aspect ratio so slots appear square.
+    // Convert slot height to width using the window's aspect ratio so the slot appears square.
     private static float squareSlotWidth(float slotHeight, float aspect) {
         return slotHeight / Math.max(0.1f, aspect);
     }
 
-    // Correct horizontal crosshair dimensions by aspect ratio so the cross stays square on wide
-    // displays.
+    // Correct the crosshair's width and thickness so both arms look equal on wide screens.
     private void updateCrosshairMesh(float viewportAspect) {
         float safeAspect = Math.max(0.1f, viewportAspect);
         float halfLengthY = 0.026f;
@@ -287,7 +289,7 @@ public final class HudRenderer implements AutoCloseable {
         crosshair.update(out.toArray());
     }
 
-    // Rebuild the combined panel, debug, hotbar, and label mesh from the current HUD state.
+    // Build the active panel first, then layer debug text, the hotbar and its label on top.
     private void updateHotbarMesh(BlockType[] hotbar, int selectedIndex, boolean showHotbarLabel,
             float viewportAspect, boolean creativeInventoryOpen, BlockType[] creativeBlocks, int creativePage,
             int creativeTotalPages, boolean chestOpen, String[] debugLines) {
@@ -342,6 +344,8 @@ public final class HudRenderer implements AutoCloseable {
         hotbarMesh.update(hotbarVertices.toArray());
     }
 
+    // Center the space for a full cube, including its side and top faces.
+    // Slabs share the same bottom edge and have a front face half as tall.
     private void addHotbarIcon(FloatArrayBuilder out, BlockType block, float x, float y, float slotWidth,
             float slotHeight, float aspect) {
         float cubeHeight = slotHeight * 0.44f;
@@ -354,6 +358,7 @@ public final class HudRenderer implements AutoCloseable {
         addBlockIcon(out, block, cubeX, cubeY, cubeWidth, cubeHeight, depthX, depthY);
     }
 
+    // Draw four strips inside the rectangle without painting the corners twice.
     private void addFrame(FloatArrayBuilder out, float x, float y, float width, float height,
             float thicknessX, float thicknessY, float[] color) {
         addRect(out, x, y + height - thicknessY, width, thicknessY, color);
@@ -362,7 +367,7 @@ public final class HudRenderer implements AutoCloseable {
         addRect(out, x + width - thicknessX, y + thicknessY, thicknessX, height - thicknessY * 2.0f, color);
     }
 
-    // Draw empty chest slots only; no container item data or slot interaction is implemented.
+    // Draw a chest with empty slots that cannot hold or move items.
     private void addChestPanel(FloatArrayBuilder out, float viewportAspect) {
         float aspect = Math.max(0.1f, viewportAspect);
         float slotHeight = fittedSlotHeight(CHEST_SLOT_HEIGHT, CHEST_COLUMNS, aspect, CHEST_PANEL_PAD_X);
@@ -393,8 +398,7 @@ public final class HudRenderer implements AutoCloseable {
         }
     }
 
-    // Derive the inventory highlight from the selected hotbar block instead of storing separate
-    // selection state.
+    // Show one inventory page and highlight the block that matches the active hotbar slot.
     private void addCreativeInventoryPanel(FloatArrayBuilder out, BlockType[] hotbar, int selectedIndex,
             BlockType[] creativeBlocks, int page, int totalPages, float viewportAspect) {
         float aspect = Math.max(0.1f, viewportAspect);
@@ -455,7 +459,7 @@ public final class HudRenderer implements AutoCloseable {
         addCenteredText(out, pageLabel, pageY, TITLE_COLOR, false);
     }
 
-    // The same dimensions drive rendering and logical-window hit testing, including HiDPI.
+    // Use the same grid dimensions to draw the inventory and detect which slot the player clicked.
     static GridLayout creativeLayout(float aspect) {
         float slotHeight = fittedSlotHeight(CREATIVE_SLOT_HEIGHT, CREATIVE_COLUMNS, aspect, CREATIVE_PANEL_PAD_X);
         float slotWidth = squareSlotWidth(slotHeight, aspect);
@@ -463,16 +467,19 @@ public final class HudRenderer implements AutoCloseable {
                 CREATIVE_COLUMNS * slotWidth, CREATIVE_ROWS * slotHeight);
     }
 
+    // Shrink square slots as needed to leave room for the padding and a margin on each side.
     private static float fittedSlotHeight(float preferred, int columns, float aspect, float paddingX) {
         return Math.min(preferred, (1.9f - 2.0f * paddingX) * Math.max(0.1f, aspect) / Math.max(1, columns));
     }
 
+    // Store the size of each slot and the entire grid, with rows counted from the top.
     record GridLayout(float slotHeight, float slotWidth, float width, float height) {
         float startX() { return -width * 0.5f; }
         float slotX(int column) { return startX() + column * slotWidth; }
         float slotY(int row) { return CREATIVE_GRID_TOP - (row + 1) * slotHeight; }
     }
 
+    // Build the panel background, outer border and raised inner edges shared by both inventories.
     private void addBlockPanel(FloatArrayBuilder out, float x, float y, float width, float height, float aspect) {
         float borderY = PANEL_BORDER_Y;
         float borderX = borderY / Math.max(0.1f, aspect);
@@ -487,13 +494,14 @@ public final class HudRenderer implements AutoCloseable {
         float faceHeight = height - borderY * 2.0f;
         addRect(out, faceX, faceY, faceWidth, faceHeight, UI_PANEL_FACE);
 
-        // Use light top/left edges and dark bottom/right edges for a raised panel.
+        // Light the top and left edges as if a light source were above the panel on the left.
         addRect(out, faceX, faceY + faceHeight - bevelY, faceWidth, bevelY, UI_PANEL_LIGHT);
         addRect(out, faceX, faceY, bevelX, faceHeight, UI_PANEL_LIGHT);
         addRect(out, faceX + bevelX, faceY, faceWidth - bevelX, bevelY, UI_PANEL_DARK);
         addRect(out, faceX + faceWidth - bevelX, faceY, bevelX, faceHeight - bevelY, UI_PANEL_DARK);
     }
 
+    // Draw a recessed slot and add a translucent highlight inside its edges when selected.
     private void addSlot(FloatArrayBuilder out, float x, float y, float width, float height, boolean selected,
             float aspect) {
         float bevelY = BEVEL_Y * 0.75f;
@@ -512,15 +520,15 @@ public final class HudRenderer implements AutoCloseable {
         }
     }
 
+    // Build a solid rectangle from its lower-left corner, width and height.
     private void addRect(FloatArrayBuilder out, float x, float y, float width, float height, float[] color) {
         float x2 = x + width;
         float y2 = y + height;
         addQuad(out, x, y, x2, y, x2, y2, x, y2, color[0], color[1], color[2], color[3]);
     }
 
-    // Use world atlas textures for all icons, with NORTH facing the viewer on cube icons.
-    // Stairs and slabs use partial cubes; fences and doors are assembled shapes; ladders, torches,
-    // and trapdoors use flat tiles.
+    // Choose a shape for each icon and use the block's own textures, with north facing the viewer on cubes.
+    // Build stairs, slabs, fences and doors from parts and use flat tiles for ladders, torches and trapdoors.
     private void addBlockIcon(FloatArrayBuilder out, BlockType type, float x, float y, float width, float height,
             float depthX, float depthY) {
         if (type == null || type == BlockType.AIR) {
@@ -550,8 +558,7 @@ public final class HudRenderer implements AutoCloseable {
         }
     }
 
-    // Build stairs from a lower slab and a raised right half, cropping the texture to match each
-    // part.
+    // Crop the block textures to fit a lower slab and a raised step on the right.
     private void addStairsIcon(FloatArrayBuilder out, BlockType type, float x, float y, float width, float height,
             float depthX, float depthY) {
         float halfWidth = width * 0.5f;
@@ -561,7 +568,7 @@ public final class HudRenderer implements AutoCloseable {
                 0.5f, 1.0f, 0.0f, 0.5f);
     }
 
-    // Use half-height cube geometry for slabs.
+    // Halve the front face height while keeping the full depth of the top face.
     private void addSlabIcon(FloatArrayBuilder out, BlockType type, float x, float y, float width, float height,
             float depthX, float depthY) {
         addPartialCube(out, type, x, y, width, height * 0.5f, depthX, depthY, 0.0f, 1.0f, 0.5f, 1.0f);
@@ -582,8 +589,7 @@ public final class HudRenderer implements AutoCloseable {
                 0.0f, 0.56f, 1.0f, 0.70f, ICON_TOP_SHADE);
     }
 
-    // Use the whole tile for flat icons so transparent torch and ladder pixels reveal the slot
-    // background.
+    // Show the whole tile so the slot background is visible through gaps in ladders and around torches.
     private void addFlatIcon(FloatArrayBuilder out, int tile, float x, float y, float width, float height) {
         addTileSubRect(out, tile, x, y, width, height, 0.0f, 0.0f, 1.0f, 1.0f, ICON_TOP_SHADE);
     }
@@ -597,9 +603,9 @@ public final class HudRenderer implements AutoCloseable {
         addFlatIcon(out, AtlasTiles.OAK_DOOR_UPPER, doorX, y + halfHeight, doorWidth, halfHeight);
     }
 
-    // Use uFrac to crop the front and top horizontally, and vFrac to crop the front and right
-    // vertically.
-    // The right face uses the full U range, and the top uses the full V range.
+    // Crop the front and top horizontally using the U fractions.
+    // Crop the front and right side vertically using the V fractions.
+    // Keep the full width of the right side and the full height of the top texture.
     private void addPartialCube(FloatArrayBuilder out, BlockType type, float x, float y, float width, float height,
             float depthX, float depthY, float uFrac0, float uFrac1, float vFrac0, float vFrac1) {
         int frontTile = type.tileForFace(Face.NORTH);
@@ -620,14 +626,14 @@ public final class HudRenderer implements AutoCloseable {
                 0.0f, vFrac0, 1.0f, vFrac1, ICON_SIDE_SHADE);
     }
 
-    // Texture fractions use image coordinates, with V = 0 at the tile's top.
+    // Measure texture fractions from the tile's top-left corner, with V increasing downward.
     private void addTileSubRect(FloatArrayBuilder out, int tile, float x, float y, float width, float height,
             float uFrac0, float vFrac0, float uFrac1, float vFrac1, float shade) {
         addTileSubQuad(out, tile, x, y, x + width, y, x + width, y + height, x, y + height,
                 uFrac0, vFrac0, uFrac1, vFrac1, shade);
     }
 
-    // Map corners a/b/c/d to texture bottom-left/bottom-right/top-right/top-left.
+    // Map the cropped tile to the four corners, starting at the bottom left and moving counterclockwise.
     private void addTileSubQuad(FloatArrayBuilder out, int tile,
             float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy,
             float uFrac0, float vFrac0, float uFrac1, float vFrac1, float shade) {
@@ -650,6 +656,7 @@ public final class HudRenderer implements AutoCloseable {
         addVertex(out, ax, ay, z, shade, shade, shade, 1.0f, uLeft, vBottom);
     }
 
+    // Shift the starting point left by half the text width to center the line on screen.
     private void addCenteredText(FloatArrayBuilder out, String text, float y, float[] color, boolean shadow) {
         if (text == null || text.isBlank()) {
             return;
@@ -657,6 +664,7 @@ public final class HudRenderer implements AutoCloseable {
         addText(out, text, -textWidth(text) * 0.5f, y, color, shadow);
     }
 
+    // Draw the optional shadow first, then place each character at a fixed horizontal interval.
     private void addText(FloatArrayBuilder out, String text, float startX, float y, float[] color, boolean shadow) {
         float advance = (FONT_GLYPH_WIDTH + FONT_GLYPH_SPACING) * TEXT_PIXEL_WIDTH;
 
@@ -678,12 +686,14 @@ public final class HudRenderer implements AutoCloseable {
         }
     }
 
+    // Count the spaces between characters without adding a gap after the last one.
     private static float textWidth(String text) {
         int charCount = text.length();
         int pixelColumns = charCount * FONT_GLYPH_WIDTH + Math.max(0, charCount - 1) * FONT_GLYPH_SPACING;
         return pixelColumns * TEXT_PIXEL_WIDTH;
     }
 
+    // Wrap debug text at the last space within 63 characters, splitting long words only when necessary.
     static List<String> wrapDebugLine(String line) {
         if (line == null || line.isBlank()) return List.of("");
         List<String> result = new ArrayList<>();
@@ -697,6 +707,7 @@ public final class HudRenderer implements AutoCloseable {
         return result;
     }
 
+    // Place wrapped lines below one another, giving each nonblank line a background sized to its text.
     private void addDebugOverlay(FloatArrayBuilder out, String[] lines) {
         float x = -0.985f;
         float lineHeight = FONT_GLYPH_HEIGHT * TEXT_PIXEL_HEIGHT;
@@ -720,6 +731,7 @@ public final class HudRenderer implements AutoCloseable {
         }
     }
 
+    // Draw a rectangle for each marked pixel and flip the row order to match the HUD's upward Y axis.
     private void addGlyph(FloatArrayBuilder out, float x, float y, String[] glyph, float[] color) {
         for (int row = 0; row < FONT_GLYPH_HEIGHT; row++) {
             String line = glyph[row];
@@ -735,7 +747,7 @@ public final class HudRenderer implements AutoCloseable {
         }
     }
 
-    // Try the exact glyph, then uppercase; unsupported characters occupy blank space.
+    // Try the exact character, then its uppercase form, and leave a blank space if neither exists.
     private String[] glyphFor(char c) {
         String[] glyph = FONT.get(c);
         if (glyph != null) {
@@ -746,8 +758,7 @@ public final class HudRenderer implements AutoCloseable {
         return glyph != null ? glyph : GLYPH_EMPTY;
     }
 
-    // Built-in five-by-seven glyphs cover current labels and debug text; glyphFor supplies the
-    // fallback.
+    // Define the five-by-seven pixel shapes used to draw labels and debug text without a font file.
     private static Map<Character, String[]> createFont() {
         Map<Character, String[]> font = new HashMap<>();
         putGlyph(font, ' ', GLYPH_EMPTY);
@@ -848,6 +859,7 @@ public final class HudRenderer implements AutoCloseable {
         addVertex(out, ax, ay, z, r, g, b, a, whiteU, whiteV);
     }
 
+    // Match the HUD shader's input order for position, color with opacity and texture coordinates.
     private void addVertex(FloatArrayBuilder out, float x, float y, float z, float r, float g, float b, float a,
             float u, float v) {
         out.add(x, y, z, r, g, b, a, u, v);
